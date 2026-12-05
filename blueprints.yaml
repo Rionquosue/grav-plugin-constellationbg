@@ -1,0 +1,31 @@
+name: Constellation Background
+slug: constellationbg
+type: plugin
+version: 0.1.0
+description: A live HTML, CSS and JS background you pick with the media picker, like a background image.
+icon: star
+author:
+  name: Rionquosue
+  url: https://github.com/Rionquosue
+homepage: https://github.com/Rionquosue/grav-plugin-constellationbg
+keywords: grav, plugin, background, animated, media
+bugs: https://github.com/Rionquosue/grav-plugin-constellationbg/issues
+docs: https://github.com/Rionquosue/grav-plugin-constellationbg/blob/main/README.md
+license: MIT
+
+dependencies:
+  - { name: grav, version: '>=2.2.40' }
+
+form:
+  validation: loose
+  fields:
+    enabled:
+      type: toggle
+      label: PLUGIN_ADMIN.PLUGIN_STATUS
+      highlight: 1
+      default: 0
+      options:
+        1: PLUGIN_ADMIN.ENABLED
+        0: PLUGIN_ADMIN.DISABLED
+      validate:
+        type: bool

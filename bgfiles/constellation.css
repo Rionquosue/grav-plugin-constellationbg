@@ -1,0 +1,7 @@
+/* Placeholder background: a night sky with stars. */
+.constellationbg .constellation {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: radial-gradient(ellipse at top, #1b2a52 0%, #0a0a1a 70%);
+}

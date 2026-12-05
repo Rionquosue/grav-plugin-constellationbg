@@ -1,0 +1,22 @@
+/* The live background layer fills the background it replaces. */
+.constellationbg {
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* The element's own background: the layer sits behind the element's content. */
+.constellationbg-host {
+  isolation: isolate;
+  background-image: none !important;
+}
+.constellationbg-host > .constellationbg {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
+
+/* A ::before or ::after background: the layer takes its place. */
+.constellationbg-host--before::before,
+.constellationbg-host--after::after {
+  background-image: none !important;
+}
