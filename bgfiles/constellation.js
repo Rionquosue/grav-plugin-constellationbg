@@ -23,8 +23,8 @@
     ['#cad7ff', 0.13, 1.35], // A
     ['#f8f7ff', 0.16, 1.2], // F
     ['#fff4ea', 0.19, 1.1], // G
-    ['#ffd2a1', 0.2, 1.0], // K
-    ['#ffcc6f', 0.2, 0.9], // M
+    ['#ffb877', 0.2, 1.0], // K
+    ['#ff9f55', 0.2, 0.9], // M
   ];
 
   const DEFAULTS = {
@@ -59,8 +59,8 @@
   const mix = (a, b, k) => a.map((v, i) => Math.round(v + (b[i] - v) * k));
   const clamp = (v) => Math.min(1, Math.max(0, v));
 
-  // Colours of the faint distant stars: mostly warm whites, a few blue.
-  const FIELD_COLORS = ['#ffffff', '#fff3e6', '#ffe6cc', '#ffd9c2', '#e0e8ff'];
+  // Colours of the faint distant stars: warm and cool whites, with clear blues and oranges.
+  const FIELD_COLORS = ['#ffffff', '#fff3e6', '#ffe6cc', '#ffd9c2', '#e0e8ff', '#a8c8ff', '#9fbfff', '#ffb27a', '#ffc58f'];
 
   // Seeded 2D value noise and fractal noise, for the cloud textures.
   const noiseField = (rand) => {
@@ -131,7 +131,7 @@
         const n = fbm(ox + x * f, oy + y * f);
         const fall = clamp(1 - Math.sqrt(u * u + v * v) * 1.3 + (n - 0.47) * 0.8);
         const edgeFade = clamp((1 - Math.sqrt(dx * dx + dy * dy)) * 4);
-        mask[y * size + x] = clamp((n - 0.42) * 3) * clamp(fall * 1.8) * edgeFade;
+        mask[y * size + x] = clamp((n - 0.37) * 3.4) * clamp(fall * 1.8) * edgeFade;
       }
     }
     const at = (x, y) => mask[Math.min(size - 1, Math.max(0, y)) * size + Math.min(size - 1, Math.max(0, x))];
@@ -143,7 +143,46 @@
         const [r, gr, b] = mix(dark, rim, edge);
         const i = (y * size + x) * 4;
         image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b;
-        image.data[i + 3] = Math.max(m * 0.85, edge) * 255;
+        image.data[i + 3] = Math.max(m, edge) * 255;
+      }
+    }
+    g.putImageData(image, 0, 0);
+    return c;
+  };
+
+  // A birth cloud: gas lit by a newborn star to one side, with sharp edges, the edges facing that star
+  // brightening from the Star Birth colour to a near-white yellow highlight.
+  const novaSprite = (fbm, rand, hex, size = 192) => {
+    const c = canvas(size, size);
+    const g = c.getContext('2d');
+    const image = g.createImageData(size, size);
+    const base = rgb(hex);
+    const bright = mix(base, [255, 244, 200], 0.75);
+    const ox = rand() * 200; const oy = rand() * 200;
+    const light = rand() * Math.PI * 2; const lx = Math.cos(light); const ly = Math.sin(light);
+    const f = 5 / size;
+    const mask = new Float32Array(size * size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const dx = (x + 0.5) / size * 2 - 1; const dy = (y + 0.5) / size * 2 - 1;
+        const n = fbm(ox + x * f, oy + y * f);
+        const fall = 1 - Math.sqrt(dx * dx + dy * dy) * 1.3 + (n - 0.47) * 1.6;
+        mask[y * size + x] = clamp((fall + (n - 0.5) * 0.8) * 6);
+      }
+    }
+    const at = (x, y) => mask[Math.min(size - 1, Math.max(0, y)) * size + Math.min(size - 1, Math.max(0, x))];
+    const step = Math.max(2, Math.round(size / 64));
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const m = mask[y * size + x];
+        const facing = clamp((m - at(Math.round(x + lx * step), Math.round(y + ly * step))) * 3);
+        const vary = clamp((fbm(oy + x * f * 3, ox + y * f * 3) - 0.35) * 3);
+        const ridge = 1 - Math.abs(2 * fbm(oy + x * f * 2.4, ox + y * f * 2.4) - 1);
+        const glow = clamp(facing * vary + ridge ** 6 * m * 0.6);
+        const [r, gr, b] = mix(base, bright, glow);
+        const i = (y * size + x) * 4;
+        image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b;
+        image.data[i + 3] = clamp(m * 0.35 + glow * 0.65) * 255;
       }
     }
     g.putImageData(image, 0, 0);
@@ -164,16 +203,16 @@
     return c;
   };
 
-  // Diffraction spikes for the brightest stars: a thin bright line fading out both ways, drawn across
-  // and up through the star for a four-point cross, at the same angle for every star as through
-  // one telescope. Kept to thin strips so the cost stays small.
+  // Lens-flare spikes for the brightest stars: a thin bright line fading out both ways, drawn twice
+  // through the star for a four-point cross. The cross turns with the star as the galaxy turns, and
+  // grows and fades with that turn. Kept to thin strips so the cost stays small.
   const spikeSprite = (hex, length = 128, vertical = false) => {
     const c = vertical ? canvas(3, length) : canvas(length, 3);
     const g = c.getContext('2d');
     const [r, gr, b] = rgb(hex);
     const line = vertical ? g.createLinearGradient(0, 0, 0, length) : g.createLinearGradient(0, 0, length, 0);
     line.addColorStop(0, `rgba(${r},${gr},${b},0)`);
-    line.addColorStop(0.5, 'rgba(255,255,255,0.9)');
+    line.addColorStop(0.5, 'rgba(255,255,255,1)');
     line.addColorStop(1, `rgba(${r},${gr},${b},0)`);
     g.fillStyle = line;
     if (vertical) g.fillRect(1, 0, 1, length); else g.fillRect(0, 1, length, 1);
@@ -192,9 +231,11 @@
     ['diffusing', 'old', 'young', 'forming'].forEach((role) => {
       sprites[role] = [cloudSprite(fbm, rand, c[role]), cloudSprite(fbm, rand, c[role])];
     });
-    const dark = mix(rgb(c.glow), rgb(c.star_birth), 0.18);
+    sprites.backlight = [cloudSprite(fbm, rand, c.star_birth), cloudSprite(fbm, rand, c.star_birth)];
+    const dark = mix(rgb(c.glow), rgb(c.star_birth), 0.06).map((v) => Math.round(v * 0.6));
     sprites.dust = [0, 1, 2].map(() => dustSprite(fbm, rand, dark, rgb(c.star_birth)));
     sprites.birth = glowSprite(c.star_birth, 48, 0.12);
+    sprites.nova = [0, 1].map(() => novaSprite(fbm, rand, c.star_birth));
     sprites.stars = SPECTRAL.map(([hex]) => glowSprite(hex));
     sprites.spikes = SPECTRAL.map(([hex]) => [spikeSprite(hex), spikeSprite(hex, 128, true)]);
 
@@ -213,9 +254,17 @@
       }
     };
     addClouds('diffusing', 12, 0.3, 1.2, 0.9, 1.4, 0.18, false);
-    addClouds('old', 16, 0.45, 1.0, 0.45, 0.75, 0.24, true);
-    addClouds('young', 18, 0.12, 0.7, 0.35, 0.6, 0.28, true);
-    addClouds('dust', 8, 0.2, 0.9, 0.22, 0.4, 0.95, true);
+    addClouds('old', 16, 0.45, 1.0, 0.45, 0.75, 0.2, true);
+    addClouds('young', 18, 0.12, 0.7, 0.35, 0.6, 0.22, true);
+    // Dark dust lanes, each with a warm glow in the Star Birth colour behind it that shows round its edges.
+    const before = clouds.length;
+    addClouds('dust', 9, 0.2, 0.9, 0.3, 0.6, 0.95, true);
+    const dust = clouds.splice(before);
+    dust.forEach((d) => clouds.push({
+      ...d, size: d.size * 1.12, alpha: 0.2,
+      sprite: sprites.backlight[Math.floor(rand() * 2)], mode: 'lighter',
+    }));
+    clouds.push(...dust);
     addClouds('forming', 12, 0.15, 0.75, 0.15, 0.3, 0.5, true);
 
     const births = Array.from({ length: 6 }, () => {
@@ -223,6 +272,15 @@
       return {
         r, a: armAngle(r), y: gauss() * 0.04, size: 0.04 + rand() * 0.03,
         period: 60 + rand() * 90, offset: rand() * 150,
+      };
+    });
+
+    // A few birth clouds: sparse, on the arms, sharp-edged and bright.
+    const novas = Array.from({ length: 4 }, () => {
+      const r = 0.2 + rand() * 0.6;
+      return {
+        r, a: armAngle(r), y: gauss() * 0.05, size: 0.08 + rand() * 0.07,
+        alpha: 0.55 + rand() * 0.3, sprite: sprites.nova[Math.floor(rand() * 2)],
       };
     });
 
@@ -235,7 +293,7 @@
         r, a: inDisc ? armAngle(r) : rand() * Math.PI * 2,
         y: inDisc ? gauss() * 0.06 : gauss() * 0.5,
         type, size: SPECTRAL[type][2] * (0.7 + rand() * 0.6),
-        spike: type === 0 || rand() < 0.05,
+        spike: type === 0 || rand() < 0.08,
         twinkle: rand() * Math.PI * 2, twinkleRate: 0.5 + rand() * 0.6,
         sx: 0, sy: 0, scale: 0, shown: false,
       };
@@ -273,7 +331,7 @@
 
     // Faint distant stars, in screen fractions, thicker where the noise says the gas is.
     const field = [];
-    while (field.length < 1600) {
+    while (field.length < 2600) {
       const x = rand(); const y = rand();
       if (rand() > 0.35 + 0.65 * clamp((fbm(x * 6, y * 6) - 0.3) * 2)) continue;
       field.push({
@@ -282,7 +340,7 @@
       });
     }
 
-    return { sprites, clouds, births, stars, constellations, field };
+    return { sprites, clouds, births, novas, stars, constellations, field };
   };
 
   let scene = null;
@@ -392,6 +450,15 @@
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.globalCompositeOperation = 'lighter';
 
+      // Birth clouds, at full resolution so their edges stay sharp.
+      scene.novas.forEach((n) => {
+        const p = project(n.r, n.a, n.y, t);
+        if (!p) return;
+        const s = n.size * p[2] * 2;
+        ctx.globalAlpha = n.alpha;
+        ctx.drawImage(n.sprite, p[0] - s / 2, p[1] - s / 2, s, s);
+      });
+
       // Star-birth regions: a steady glow; with Star Birth on, each also flares up now and then.
       scene.births.forEach((b) => {
         const p = project(b.r, b.a, b.y, t);
@@ -416,10 +483,16 @@
         ctx.globalAlpha = 0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate);
         ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
         if (s.spike) {
-          const reach = size * 9;
+          const turned = s.a + (TURN / (0.3 + s.r)) * t;
+          const swell = 0.5 + 0.5 * Math.sin(2 * turned + s.twinkle);
+          const reach = size * (4 + 3 * swell);
           const [across, up] = scene.sprites.spikes[s.type];
-          ctx.drawImage(across, s.sx - reach / 2, s.sy - 1.5, reach, 3);
-          ctx.drawImage(up, s.sx - 1.5, s.sy - reach / 2, 3, reach);
+          const cos = Math.cos(turned) * ratio; const sin = Math.sin(turned) * ratio;
+          ctx.globalAlpha *= 0.25 + 0.25 * swell;
+          ctx.setTransform(cos, sin, -sin, cos, s.sx * ratio, s.sy * ratio);
+          ctx.drawImage(across, -reach / 2, -1.5, reach, 3);
+          ctx.drawImage(up, -1.5, -reach / 2, 3, reach);
+          ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
         }
       });
 

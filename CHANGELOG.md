@@ -4,6 +4,6 @@
 1. [](#new)
     * Copies a marker image to the site Media library (`constellationbg/constellation.svg`) so the media picker lists it
     * Wherever the marker is a background (an element's own, or its `::before` or `::after`), replaces it with the live background in `bgfiles/`, sized to fill it
-    * Cosmic background: a slowly turning 3D nebula of wispy gas clouds, dark dust columns with lit edges, and proto-stars coloured by spectral class (the brightest with diffraction spikes) over a field of faint distant stars, drawn with the browser's canvas at up to 30 frames a second
+    * Cosmic background: a slowly turning 3D nebula of wispy gas clouds, backlit dark dust lanes, a few sharp-edged birth clouds, and proto-stars coloured by spectral class (the brightest with a lens flare that turns with the galaxy) over a field of faint distant stars, drawn with the browser's canvas at up to 30 frames a second
     * Moving the pointer or a finger across it highlights the nearest constellation
     * **Seed**, **Star Birth** and a six-colour **Palette** setting
