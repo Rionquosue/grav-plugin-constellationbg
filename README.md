@@ -15,8 +15,8 @@ The marker is copied again if it is deleted while the plugin is enabled. An exis
 A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canvas (no libraries, nothing loaded from elsewhere):
 
 * The nebula turns and breathes very slowly, like a galaxy: a full turn takes about half an hour, so the motion only shows over minutes.
-* The gas is wispy, threaded with bright filaments. Dark dust lanes cross it, glowing in the Star Birth colour round their edges, as if lit from behind.
-* A few sharp-edged birth clouds, in the Star Birth colour, brighten to a pale yellow on the side facing the star that lights them.
+* Every shape is fractal noise, tuned so its outlines are as rough as those measured on real interstellar clouds (a contour dimension of about 1.36). The gas is wispy, folded by domain warping and threaded with bright filaments. Dark dust lanes cross it, thin enough at their edges to show what lies behind, and glowing in the Star Birth colour on their lit side.
+* A few birth clouds, in the Star Birth colour, built like the pillars and globules of star-forming regions: fingers or comet-shaped knots pointing at the bright core, which turn to keep facing it as the galaxy turns. The side facing the light has thin, sharp fronts brightening to a pale yellow, layer over layer; the far side fades away softly, and the body is translucent, so the gas glows through it.
 * Proto-stars are coloured by spectral class, from blue-white O and B stars to orange K and M stars. The brightest have a soft four-point lens flare that turns with the galaxy and swells and fades as it turns. A still field of faint distant stars, warm and cool, lies behind them.
 * Moving the pointer, or a finger, across the background highlights the nearest constellation: faint lines join its stars and they glow. The highlight fades a couple of seconds after the pointer stops.
 * It runs at up to 30 frames a second. The gas is drawn at quarter resolution, a sixth at a time, and nothing is drawn while the background is off screen or the tab is hidden.
@@ -53,3 +53,14 @@ Requires Grav 2.2.40 or later.
 ## Licence
 
 MIT
+
+## Sources
+
+The shapes and lighting follow these:
+
+* [Combes 1998](https://arxiv.org/abs/astro-ph/9804048) and [Sánchez, Alfaro & Pérez 2008](https://arxiv.org/abs/0803.1389): how rough cloud outlines are, which sets how fast the noise's octaves fade.
+* [Tremblin et al. 2013](https://arxiv.org/abs/1311.3664): pillars point at the star that shapes them, globules are cometary, and the front is sharp on the star side.
+* [Mizuta et al. 2006](https://arxiv.org/abs/astro-ph/0604545): the ionization front is a thin layer.
+* [Inigo Quilez, domain warping](https://iquilezles.org/articles/warp).
+* [Scratchapixel, volume rendering](https://scratchapixel.com/lessons/3d-basic-rendering/volume-rendering-for-developers/volume-rendering-3D-density-field.html): light through gas falls off exponentially with its depth (Beer-Lambert).
+* Levine & Luong, Rendering a Nebula (Stanford): perturbing where the noise is sampled gives better shapes than perturbing the density.
