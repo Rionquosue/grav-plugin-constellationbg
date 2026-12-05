@@ -1,1 +1,10 @@
 enabled: true
+seed: 1               # the same seed always gives the same layout
+star_birth: false     # true: star-birth regions also flare up now and then
+colors:
+  star_birth: '#E4985F'  # active star-birth regions and their flares
+  forming: '#B1B2A4'     # highlights of forming gas clouds
+  diffusing: '#496C70'   # gas clouds that thin out into the background
+  young: '#468997'       # younger gas clouds
+  old: '#709E9F'         # older gas clouds
+  glow: '#121A1E'        # glow of the gradient behind the nebula

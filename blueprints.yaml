@@ -29,3 +29,58 @@ form:
         0: PLUGIN_ADMIN.DISABLED
       validate:
         type: bool
+    seed:
+      type: number
+      label: Seed
+      default: 1
+      help: 'The same seed always gives the same nebula and stars. Change it for a different layout.'
+      validate:
+        type: int
+        min: 0
+        max: 4294967295
+    star_birth:
+      type: toggle
+      label: Star Birth
+      highlight: 0
+      default: 0
+      help: 'Off, star-birth regions glow steadily. On, they also flare up now and then.'
+      options:
+        1: PLUGIN_ADMIN.ENABLED
+        0: PLUGIN_ADMIN.DISABLED
+      validate:
+        type: bool
+    palette_section:
+      type: section
+      title: Palette
+      underline: true
+      text: 'The background behind the nebula is always black.'
+    colors.star_birth:
+      type: colorpicker
+      label: Star Birth
+      default: '#E4985F'
+      help: 'Active star-birth regions and their flares.'
+    colors.forming:
+      type: colorpicker
+      label: Forming Clouds
+      default: '#B1B2A4'
+      help: 'Highlights of gas clouds that are forming stars.'
+    colors.diffusing:
+      type: colorpicker
+      label: Diffusing Clouds
+      default: '#496C70'
+      help: 'Gas clouds that thin out into the background.'
+    colors.young:
+      type: colorpicker
+      label: Young Clouds
+      default: '#468997'
+      help: 'Younger gas clouds of the nebula.'
+    colors.old:
+      type: colorpicker
+      label: Old Clouds
+      default: '#709E9F'
+      help: 'Older gas clouds of the nebula.'
+    colors.glow:
+      type: colorpicker
+      label: Background Glow
+      default: '#121A1E'
+      help: 'The glow of the gradient behind the nebula.'

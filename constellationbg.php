@@ -19,6 +19,16 @@ class ConstellationbgPlugin extends Plugin
     /** The marker's path in the site Media library. */
     private const string MARKER = 'constellationbg/constellation.svg';
 
+    /** Palette colours and their defaults. */
+    private const array COLORS = [
+        'star_birth' => '#E4985F',
+        'forming' => '#B1B2A4',
+        'diffusing' => '#496C70',
+        'young' => '#468997',
+        'old' => '#709E9F',
+        'glow' => '#121A1E',
+    ];
+
     public static function getSubscribedEvents(): array
     {
         return [
@@ -56,12 +66,35 @@ class ConstellationbgPlugin extends Plugin
         copy(__DIR__ . '/bgfiles/constellation.svg', $target);
     }
 
+    /**
+     * The background's settings: the seed, Star Birth and the palette. Colours that are not
+     * hex colours fall back to their defaults.
+     *
+     * @return array{seed: int, star_birth: bool, colors: array<string, string>}
+     */
+    private function settings(): array
+    {
+        $config = $this->config->get('plugins.constellationbg', []);
+        $colors = [];
+        foreach (self::COLORS as $key => $default) {
+            $value = trim((string) ($config['colors'][$key] ?? ''));
+            $colors[$key] = preg_match('/^#[0-9a-f]{6}$/i', $value) ? $value : $default;
+        }
+        $seed = $config['seed'] ?? 1;
+
+        return [
+            'seed' => is_numeric($seed) ? max(0, min(4294967295, (int) $seed)) : 1,
+            'star_birth' => (bool) ($config['star_birth'] ?? false),
+            'colors' => $colors,
+        ];
+    }
+
     /** Adds the background's CSS and JS, and hands its HTML and the marker path to the loader. */
     public function onTwigSiteVariables(): void
     {
         $html = (string) file_get_contents(__DIR__ . '/bgfiles/constellation.html');
         $config = json_encode(
-            ['marker' => '/' . self::MARKER, 'html' => $html],
+            ['marker' => '/' . self::MARKER, 'html' => $html, 'settings' => $this->settings()],
             JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
         );
 

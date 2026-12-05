@@ -1,23 +1,392 @@
-// Placeholder background: draws stars on the canvas and redraws them whenever the layer changes size.
-document.addEventListener('constellationbg:mount', (event) => {
-  const canvas = event.target.querySelector('canvas.constellation');
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const stars = Array.from({ length: 150 }, () => [Math.random(), Math.random(), Math.random() * 1.2 + 0.3]);
+// Cosmic background: a slowly turning 3D nebula of gas clouds and stars, drawn with the 2D canvas.
+// Everything is placed from the seed, so the same seed always gives the same sky. Moving the pointer
+// or a finger across it highlights the nearest constellation. Capped at 30 frames a second. The gas
+// changes over minutes, so it is drawn at quarter resolution on its own canvas, which the browser
+// scales up, and each redraw is spread over six frames so no single frame carries it.
+(() => {
+  const FRAME_MS = 1000 / 30;
+  const NEBULA_EVERY = 6;
+  const NEBULA_SCALE = 0.25;
+  const MAX_PIXELS = 2200000;
+  const TILT = 1.05;
+  const CAMERA = 2.2;
+  const TURN = (2 * Math.PI) / 1800 * 0.8;
+  const BREATHE_SECONDS = 240;
+  const HIGHLIGHT_PX = 120;
+  const POINTER_IDLE_MS = 2500;
 
-  const draw = () => {
-    const ratio = window.devicePixelRatio || 1;
-    const { width, height } = canvas.getBoundingClientRect();
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.fillStyle = '#fff3c2';
-    stars.forEach(([x, y, r]) => {
-      ctx.beginPath();
-      ctx.arc(x * width, y * height, r, 0, Math.PI * 2);
-      ctx.fill();
-    });
+  // Proto-star colours by spectral class, with how common each is here and its size.
+  const SPECTRAL = [
+    ['#9bb0ff', 0.03, 1.9], // O
+    ['#aabfff', 0.09, 1.6], // B
+    ['#cad7ff', 0.13, 1.35], // A
+    ['#f8f7ff', 0.16, 1.2], // F
+    ['#fff4ea', 0.19, 1.1], // G
+    ['#ffd2a1', 0.2, 1.0], // K
+    ['#ffcc6f', 0.2, 0.9], // M
+  ];
+
+  const DEFAULTS = {
+    seed: 1,
+    star_birth: false,
+    colors: {
+      star_birth: '#E4985F', forming: '#B1B2A4', diffusing: '#496C70',
+      young: '#468997', old: '#709E9F', glow: '#121A1E',
+    },
   };
 
-  new ResizeObserver(draw).observe(canvas);
-});
+  const given = (window.ConstellationBG && window.ConstellationBG.settings) || {};
+  const settings = {
+    seed: Number.isFinite(given.seed) ? given.seed : DEFAULTS.seed,
+    star_birth: Boolean(given.star_birth),
+    colors: { ...DEFAULTS.colors, ...(given.colors || {}) },
+  };
+
+  // Seeded random numbers (mulberry32).
+  const random = (seed) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+
+  // Seeded 2D value noise and fractal noise, for the cloud textures.
+  const noiseField = (rand) => {
+    const size = 256;
+    const values = Float32Array.from({ length: size * size }, rand);
+    const at = (x, y) => values[(y & 255) * size + (x & 255)];
+    const noise = (x, y) => {
+      const xi = Math.floor(x); const yi = Math.floor(y);
+      let fx = x - xi; let fy = y - yi;
+      fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+      const top = at(xi, yi) + (at(xi + 1, yi) - at(xi, yi)) * fx;
+      const bottom = at(xi, yi + 1) + (at(xi + 1, yi + 1) - at(xi, yi + 1)) * fx;
+      return top + (bottom - top) * fy;
+    };
+    return (x, y) => {
+      let sum = 0; let amp = 0.5;
+      for (let i = 0; i < 4; i++) { sum += amp * noise(x, y); x *= 2.2; y *= 2.2; amp *= 0.5; }
+      return sum;
+    };
+  };
+
+  const canvas = (w, h) => {
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return c;
+  };
+
+  // A soft, wispy cloud texture in one colour.
+  const cloudSprite = (fbm, rand, hex, size = 96) => {
+    const c = canvas(size, size);
+    const g = c.getContext('2d');
+    const image = g.createImageData(size, size);
+    const [r, gr, b] = rgb(hex);
+    const ox = rand() * 200; const oy = rand() * 200;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const dx = (x + 0.5) / size * 2 - 1; const dy = (y + 0.5) / size * 2 - 1;
+        const fall = Math.max(0, 1 - Math.sqrt(dx * dx + dy * dy));
+        const n = fbm(ox + x * 0.045, oy + y * 0.045);
+        const a = Math.min(1, Math.max(0, (n - 0.3) * 2.2)) * fall * fall;
+        const i = (y * size + x) * 4;
+        image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b; image.data[i + 3] = a * 255;
+      }
+    }
+    g.putImageData(image, 0, 0);
+    return c;
+  };
+
+  // A round glow: a bright core fading out through the colour.
+  const glowSprite = (hex, size = 32, core = 0.25) => {
+    const c = canvas(size, size);
+    const g = c.getContext('2d');
+    const [r, gr, b] = rgb(hex);
+    const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(core, `rgba(${r},${gr},${b},0.9)`);
+    grad.addColorStop(1, `rgba(${r},${gr},${b},0)`);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, size, size);
+    return c;
+  };
+
+  // The galaxy, in world units: a disc of radius about 1 in the x-z plane, with two spiral arms.
+  const buildScene = () => {
+    const rand = random(settings.seed);
+    const fbm = noiseField(rand);
+    const gauss = () => (rand() + rand() + rand() - 1.5) / 1.5;
+    const armAngle = (r) => Math.floor(rand() * 2) * Math.PI + r * 2.6 + gauss() * 0.35;
+    const c = settings.colors;
+
+    const sprites = {};
+    ['diffusing', 'old', 'young', 'forming'].forEach((role) => {
+      sprites[role] = [cloudSprite(fbm, rand, c[role]), cloudSprite(fbm, rand, c[role])];
+    });
+    sprites.birth = glowSprite(c.star_birth, 48, 0.12);
+    sprites.stars = SPECTRAL.map(([hex]) => glowSprite(hex));
+
+    const clouds = [];
+    const addClouds = (role, count, rMin, rMax, sMin, sMax, alpha, onArm) => {
+      for (let i = 0; i < count; i++) {
+        const r = rMin + rand() * (rMax - rMin);
+        clouds.push({
+          r, a: onArm ? armAngle(r) : rand() * Math.PI * 2, y: gauss() * 0.08,
+          size: sMin + rand() * (sMax - sMin), alpha: alpha * (0.7 + rand() * 0.3),
+          sprite: sprites[role][Math.floor(rand() * 2)],
+        });
+      }
+    };
+    addClouds('diffusing', 14, 0.3, 1.15, 0.9, 1.3, 0.18, false);
+    addClouds('old', 18, 0.45, 1.0, 0.45, 0.7, 0.26, true);
+    addClouds('young', 22, 0.12, 0.7, 0.35, 0.55, 0.3, true);
+    addClouds('forming', 12, 0.15, 0.75, 0.15, 0.3, 0.5, true);
+
+    const births = Array.from({ length: 6 }, () => {
+      const r = 0.2 + rand() * 0.5;
+      return {
+        r, a: armAngle(r), y: gauss() * 0.04, size: 0.08 + rand() * 0.05,
+        period: 60 + rand() * 90, offset: rand() * 150,
+      };
+    });
+
+    const stars = Array.from({ length: 420 }, () => {
+      const inDisc = rand() < 0.7;
+      const r = inDisc ? 0.05 + rand() * 1.05 : 0.1 + rand() * 1.1;
+      let pick = rand(); let type = 0;
+      while (type < SPECTRAL.length - 1 && pick > SPECTRAL[type][1]) { pick -= SPECTRAL[type][1]; type++; }
+      return {
+        r, a: inDisc ? armAngle(r) : rand() * Math.PI * 2,
+        y: inDisc ? gauss() * 0.06 : gauss() * 0.5,
+        type, size: SPECTRAL[type][2] * (0.7 + rand() * 0.6),
+        twinkle: rand() * Math.PI * 2, twinkleRate: 0.5 + rand() * 0.6,
+        sx: 0, sy: 0, scale: 0, shown: false,
+      };
+    });
+
+    // Constellations: a star and its nearest neighbours, joined by their shortest connecting lines.
+    const constellations = [];
+    const taken = new Set();
+    const position = (s) => [s.r * Math.cos(s.a), s.y, s.r * Math.sin(s.a)];
+    const gap = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+    stars.forEach((anchor, index) => {
+      if (taken.has(index) || rand() > 0.12) return;
+      const p = position(anchor);
+      const near = stars.map((s, i) => [i, gap(p, position(s))])
+        .filter(([i]) => !taken.has(i))
+        .sort((x, y) => x[1] - y[1])
+        .slice(0, 4 + Math.floor(rand() * 3))
+        .map(([i]) => i);
+      if (near.length < 3) return;
+      near.forEach((i) => taken.add(i));
+      const edges = [];
+      const joined = [near[0]];
+      while (joined.length < near.length) {
+        let best = null;
+        joined.forEach((i) => near.forEach((j) => {
+          if (joined.includes(j)) return;
+          const d = gap(position(stars[i]), position(stars[j]));
+          if (!best || d < best[2]) best = [i, j, d];
+        }));
+        edges.push([best[0], best[1]]);
+        joined.push(best[1]);
+      }
+      constellations.push({ members: near, edges, level: 0 });
+    });
+
+    return { sprites, clouds, births, stars, constellations };
+  };
+
+  let scene = null;
+
+  const start = (layer) => {
+    const view = layer.querySelector('canvas.constellation');
+    const gas = layer.querySelector('canvas.constellation-gas');
+    if (!view || !gas) return;
+    scene = scene || buildScene();
+    const ctx = view.getContext('2d');
+    const gctx = gas.getContext('2d');
+    const nebula = canvas(1, 1);
+    const nctx = nebula.getContext('2d');
+    const glow = rgb(settings.colors.glow);
+
+    let width = 0; let height = 0; let ratio = 1; let focal = 1;
+    let frame = 0; let last = 0; let begun = 0; let onScreen = true;
+    const pointer = { x: 0, y: 0, at: -Infinity };
+
+    const resize = () => {
+      const box = view.getBoundingClientRect();
+      width = box.width; height = box.height;
+      ratio = Math.min(window.devicePixelRatio || 1, 1.5);
+      if (width * height * ratio * ratio > MAX_PIXELS) ratio = Math.sqrt(MAX_PIXELS / (width * height));
+      view.width = Math.max(1, Math.round(width * ratio));
+      view.height = Math.max(1, Math.round(height * ratio));
+      nebula.width = gas.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
+      nebula.height = gas.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+      focal = Math.max(width, height) * 0.6 * CAMERA;
+      // A new size clears the gas canvas, so the whole gas is redrawn at once.
+      const t = (performance.now() - begun) / 1000;
+      for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
+      frame = 0;
+    };
+
+    // World position after the turn and breathing, tilted towards the viewer and projected.
+    const project = (r, a, y, t) => {
+      const breathe = 1 + 0.04 * Math.sin((2 * Math.PI * t) / BREATHE_SECONDS);
+      const angle = a + (TURN / (0.3 + r)) * t;
+      const x = r * breathe * Math.cos(angle);
+      const z = r * breathe * Math.sin(angle);
+      const ty = y * Math.cos(TILT) - z * Math.sin(TILT);
+      const tz = y * Math.sin(TILT) + z * Math.cos(TILT);
+      const depth = CAMERA - tz;
+      if (depth < 0.2) return null;
+      const scale = focal / depth;
+      return [width / 2 + x * scale, height / 2 - ty * scale, scale];
+    };
+
+    // One sixth of a gas redraw: the first part clears and lays the glow, the last shows the result.
+    let gasTime = 0;
+    const drawNebula = (t, part) => {
+      const w = nebula.width; const h = nebula.height; const k = w / width;
+      if (part === 0) gasTime = t;
+      const count = scene.clouds.length;
+      const from = Math.floor((count * part) / NEBULA_EVERY);
+      const to = Math.floor((count * (part + 1)) / NEBULA_EVERY);
+      if (part > 0) {
+        nctx.globalCompositeOperation = 'lighter';
+        drawClouds(from, to, k);
+        if (part === NEBULA_EVERY - 1) gctx.drawImage(nebula, 0, 0);
+        return;
+      }
+      nctx.globalCompositeOperation = 'source-over';
+      nctx.fillStyle = '#000';
+      nctx.fillRect(0, 0, w, h);
+      const grad = nctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.max(w, h) * 0.75);
+      grad.addColorStop(0, `rgba(${glow[0]},${glow[1]},${glow[2]},1)`);
+      grad.addColorStop(1, `rgba(${glow[0]},${glow[1]},${glow[2]},0)`);
+      nctx.fillStyle = grad;
+      nctx.fillRect(0, 0, w, h);
+      nctx.globalCompositeOperation = 'lighter';
+      drawClouds(from, to, k);
+    };
+
+    const drawClouds = (from, to, k) => {
+      for (let i = from; i < to; i++) {
+        const c = scene.clouds[i];
+        const p = project(c.r, c.a, c.y, gasTime);
+        if (!p) continue;
+        const s = c.size * p[2] * 2 * k;
+        nctx.globalAlpha = c.alpha;
+        nctx.drawImage(c.sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
+      }
+      nctx.globalAlpha = 1;
+    };
+
+    const draw = (now) => {
+      const t = (now - begun) / 1000;
+      drawNebula(t, frame % NEBULA_EVERY);
+      frame++;
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, view.width, view.height);
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.globalCompositeOperation = 'lighter';
+
+      // Star-birth regions: a steady glow; with Star Birth on, each also flares up now and then.
+      scene.births.forEach((b) => {
+        const p = project(b.r, b.a, b.y, t);
+        if (!p) return;
+        let flare = 0;
+        if (settings.star_birth) {
+          const phase = (t + b.offset) % b.period;
+          if (phase < 1.5) flare = phase / 1.5;
+          else if (phase < 10) flare = Math.exp(-(phase - 1.5) / 2);
+        }
+        const s = b.size * p[2] * (1 + flare * 1.5);
+        ctx.globalAlpha = Math.min(1, 0.45 + flare * 0.55);
+        ctx.drawImage(scene.sprites.birth, p[0] - s / 2, p[1] - s / 2, s, s);
+      });
+
+      scene.stars.forEach((s) => {
+        const p = project(s.r, s.a, s.y, t);
+        s.shown = Boolean(p);
+        if (!p) return;
+        [s.sx, s.sy, s.scale] = p;
+        const size = s.size * Math.max(2, Math.min(7, p[2] / 140));
+        ctx.globalAlpha = 0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate);
+        ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
+      });
+
+      // The constellation nearest the pointer fades in: its connecting lines and a glow on its stars.
+      const active = now - pointer.at < POINTER_IDLE_MS;
+      let nearest = null; let nearestGap = HIGHLIGHT_PX;
+      if (active) {
+        scene.constellations.forEach((c) => {
+          c.members.forEach((i) => {
+            const s = scene.stars[i];
+            if (!s.shown) return;
+            const d = Math.hypot(s.sx - pointer.x, s.sy - pointer.y);
+            if (d < nearestGap) { nearestGap = d; nearest = c; }
+          });
+        });
+      }
+      ctx.lineWidth = 1;
+      scene.constellations.forEach((c) => {
+        c.level += ((c === nearest ? 1 : 0) - c.level) * 0.08;
+        if (c.level < 0.01) return;
+        c.edges.forEach(([i, j]) => {
+          const a = scene.stars[i]; const b = scene.stars[j];
+          if (!a.shown || !b.shown) return;
+          const line = ctx.createLinearGradient(a.sx, a.sy, b.sx, b.sy);
+          line.addColorStop(0, SPECTRAL[a.type][0]);
+          line.addColorStop(1, SPECTRAL[b.type][0]);
+          ctx.globalAlpha = c.level * 0.45;
+          ctx.strokeStyle = line;
+          ctx.beginPath();
+          ctx.moveTo(a.sx, a.sy);
+          ctx.lineTo(b.sx, b.sy);
+          ctx.stroke();
+        });
+        c.members.forEach((i) => {
+          const s = scene.stars[i];
+          if (!s.shown) return;
+          const size = s.size * Math.max(2, Math.min(7, s.scale / 140)) * 3;
+          ctx.globalAlpha = c.level * 0.6;
+          ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
+        });
+      });
+      ctx.globalAlpha = 1;
+    };
+
+    const loop = (now) => {
+      requestAnimationFrame(loop);
+      if (!onScreen || document.hidden || width < 1 || height < 1) return;
+      if (now - last < FRAME_MS - 1) return;
+      last = now;
+      draw(now);
+    };
+
+    const track = (x, y) => {
+      const box = view.getBoundingClientRect();
+      pointer.x = x - box.left; pointer.y = y - box.top; pointer.at = performance.now();
+    };
+    window.addEventListener('pointermove', (e) => track(e.clientX, e.clientY), { passive: true });
+    window.addEventListener('touchmove', (e) => {
+      if (e.touches[0]) track(e.touches[0].clientX, e.touches[0].clientY);
+    }, { passive: true });
+
+    new ResizeObserver(resize).observe(view);
+    new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; }).observe(view);
+    begun = performance.now();
+    resize();
+    requestAnimationFrame(loop);
+  };
+
+  document.addEventListener('constellationbg:mount', (event) => start(event.target));
+})();

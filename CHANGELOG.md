@@ -3,5 +3,7 @@
 
 1. [](#new)
     * Copies a marker image to the site Media library (`constellationbg/constellation.svg`) so the media picker lists it
-    * Wherever the marker is a background (an element's own, or its `::before` or `::after`), replaces it with the live HTML, CSS and JS in `bgfiles/`, sized to fill it
-    * Placeholder starfield background
+    * Wherever the marker is a background (an element's own, or its `::before` or `::after`), replaces it with the live background in `bgfiles/`, sized to fill it
+    * Cosmic background: a slowly turning 3D nebula of gas clouds and proto-stars coloured by spectral class, drawn with the browser's canvas at up to 30 frames a second
+    * Moving the pointer or a finger across it highlights the nearest constellation
+    * **Seed**, **Star Birth** and a six-colour **Palette** setting

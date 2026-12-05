@@ -1,7 +1,12 @@
-/* Placeholder background: a night sky with stars. */
+/* The cosmic background: the gas canvas on a black sky, with the stars canvas over it. */
+.constellationbg .constellation-gas,
 .constellationbg .constellation {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  background: radial-gradient(ellipse at top, #1b2a52 0%, #0a0a1a 70%);
+}
+.constellationbg .constellation-gas {
+  background: #000;
 }
