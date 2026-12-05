@@ -15,7 +15,8 @@ The marker is copied again if it is deleted while the plugin is enabled. An exis
 A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canvas (no libraries, nothing loaded from elsewhere):
 
 * The nebula turns and breathes very slowly, like a galaxy: a full turn takes about half an hour, so the motion only shows over minutes.
-* Proto-stars are coloured by spectral class, from blue-white O and B stars to orange K and M stars.
+* The gas is wispy, threaded with bright filaments, and dark dust columns cross it, their edges lit in the Star Birth colour.
+* Proto-stars are coloured by spectral class, from blue-white O and B stars to orange K and M stars. The brightest have four-point diffraction spikes, and a still field of faint distant stars lies behind them.
 * Moving the pointer, or a finger, across the background highlights the nearest constellation: faint lines join its stars and they glow. The highlight fades a couple of seconds after the pointer stops.
 * It runs at up to 30 frames a second. The gas is drawn at quarter resolution, a sixth at a time, and nothing is drawn while the background is off screen or the tab is hidden.
 
@@ -37,7 +38,7 @@ The sky behind the nebula is always black.
 
 `bgfiles/` holds the background:
 
-* `constellation.html`: the HTML put into each background (the gas canvas and the stars canvas).
+* `constellation.html`: the HTML put into each background (the gas canvas, the distant-stars canvas and the stars canvas).
 * `constellation.css`: its styles.
 * `constellation.js`: its script. Each background layer (`.constellationbg`) gets a `constellationbg:mount` event when it is added; the script starts that layer from the event.
 * `constellation.svg`: the marker image.
