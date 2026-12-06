@@ -1,14 +1,18 @@
 // Cosmic background: a slowly turning 3D nebula of gas clouds and stars, drawn with the 2D canvas.
 // Everything is placed from the seed, so the same seed always gives the same sky. Moving the pointer
 // or a finger across it highlights the nearest constellation. Capped at 30 frames a second. The gas
-// changes over minutes, so it is drawn at quarter resolution on its own canvas, which the browser
-// scales up, and each redraw is spread over six frames so no single frame carries it. A still field
+// moves by at most two pixels a second, so it is drawn at half resolution, a 24th at a time so no
+// single frame carries it, then sharpened (in a worker where the page allows one) onto its own
+// canvas, which the browser scales up. The cloud sprites are marched at a lower resolution still,
+// then enlarged and sharpened. A still field
 // of faint distant stars has its own canvas, drawn only when the size changes, and the birth clouds
 // have another, redrawn with the gas.
 (() => {
   const FRAME_MS = 1000 / 30;
-  const NEBULA_EVERY = 6;
-  const NEBULA_SCALE = 0.25;
+  const NEBULA_EVERY = 24;
+  const NEBULA_SCALE = 0.5;
+  const GAS_SCALE = 0.5;
+  const NEAR_EVERY = 6;
   const MAX_PIXELS = 2200000;
   const TILT = 1.05;
   const CAMERA = 2.2;
@@ -16,6 +20,8 @@
   const BREATHE_SECONDS = 240;
   const HIGHLIGHT_PX = 120;
   const POINTER_IDLE_MS = 2500;
+  // How strongly the enlarged gas is sharpened.
+  const SHARPEN = 1.2;
   // Brings the 3D noise to the same spread as the flat noise (measured).
   const NOISE3_SCALE = 0.72;
 
@@ -115,6 +121,9 @@
   // which drags its blobs out into the folded sheets and filaments seen in turbulent gas. The push
   // uses only the three broadest octaves; finer ones would fold the field into static.
   const warped = (fbm, k = 2.5, octaves = 6) => (x, y) => fbm(x + k * (fbm(x, y, 3) - 0.47), y + k * (fbm(x + 5.2, y + 1.3, 3) - 0.47), octaves);
+
+  // Lets the page get on with other work between the slower steps of building the scene.
+  const breathe = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
   const canvas = (w, h) => {
     const c = document.createElement('canvas');
@@ -257,6 +266,49 @@
     return tubes(fingers);
   };
 
+  // Doubles an image's size (n by n, with the given number of channels), filling in between pixels.
+  const enlarge = (src, n, channels) => {
+    const m = n * 2;
+    const out = new Float32Array(m * m * channels);
+    for (let y = 0; y < m; y++) {
+      const sy = Math.min(n - 1, Math.max(0, (y - 0.5) / 2)); const y0 = Math.floor(sy); const y1 = Math.min(n - 1, y0 + 1); const fy = sy - y0;
+      for (let x = 0; x < m; x++) {
+        const sx = Math.min(n - 1, Math.max(0, (x - 0.5) / 2)); const x0 = Math.floor(sx); const x1 = Math.min(n - 1, x0 + 1); const fx = sx - x0;
+        for (let c = 0; c < channels; c++) {
+          const top = src[(y0 * n + x0) * channels + c] * (1 - fx) + src[(y0 * n + x1) * channels + c] * fx;
+          const bottom = src[(y1 * n + x0) * channels + c] * (1 - fx) + src[(y1 * n + x1) * channels + c] * fx;
+          out[(y * m + x) * channels + c] = top + (bottom - top) * fy;
+        }
+      }
+    }
+    return out;
+  };
+
+  // An unsharp mask: each pixel pushed away from the blur of its neighbours, by the given amount,
+  // which brings back crisp edges after enlarging.
+  const sharpen = (img, n, channels, amount = 1) => {
+    const blur = new Float32Array(img.length);
+    const tmp = new Float32Array(img.length);
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const l = Math.max(0, x - 1); const r = Math.min(n - 1, x + 1);
+        for (let c = 0; c < channels; c++) {
+          tmp[(y * n + x) * channels + c] = (img[(y * n + l) * channels + c] + 2 * img[(y * n + x) * channels + c] + img[(y * n + r) * channels + c]) / 4;
+        }
+      }
+    }
+    for (let y = 0; y < n; y++) {
+      const u = Math.max(0, y - 1); const d = Math.min(n - 1, y + 1);
+      for (let x = 0; x < n; x++) {
+        for (let c = 0; c < channels; c++) {
+          blur[(y * n + x) * channels + c] = (tmp[(u * n + x) * channels + c] + 2 * tmp[(y * n + x) * channels + c] + tmp[(d * n + x) * channels + c]) / 4;
+        }
+      }
+    }
+    for (let i = 0; i < img.length; i++) img[i] = Math.max(0, img[i] + (img[i] - blur[i]) * amount);
+    return img;
+  };
+
   // A cloud built as a volume and lit by the bright core, which lies off the +x side.
   // - Density: the shape, with each sample point pushed about by 3D fractal noise and its depth
   //   roughened by more, which gives better bumps than adding noise to the density alone (Levine &
@@ -268,29 +320,63 @@
   // - View: each pixel looks through the volume, the glow of each step dimmed by the gas in front of
   //   it (Scratchapixel, volume rendering). What lies behind shows through as much as the gas lets it.
   // Returns two sprites: the absorbing body, drawn over what is behind, and the glow, added on top.
-  const volumeCloud = (n3, rand, look) => {
+  const volumeCloud = async (n3, rand, look) => {
     const N = look.size; const D = look.depth;
     const px = 2 / N; const dz = 2 / D; const plane = N * N;
     const { shape, warp, bump } = look;
     const ox = rand() * 100; const oy = rand() * 100; const oz = rand() * 100;
     const reach = (warp + bump) * 0.35 + 0.05;
+    // The push is smooth, so it is worked out on a grid four times coarser across and filled in
+    // between, which saves most of the cost.
+    const G = 4; const M = Math.ceil(N / G) + 1;
+    const push = new Float32Array(M * M * D * 3);
+    for (let z = 0; z < D; z++) {
+      const w = (z + 0.5) * dz - 1;
+      for (let gy = 0; gy < M; gy++) {
+        const v = (gy * G + 0.5) * px - 1;
+        for (let gx = 0; gx < M; gx++) {
+          const u = (gx * G + 0.5) * px - 1;
+          const k = ((z * M + gy) * M + gx) * 3;
+          push[k] = (n3(ox + u * 1.4, oy + v * 1.4, oz + w * 1.4, 2) - 0.47) * warp;
+          push[k + 1] = (n3(ox + 7.1 + u * 1.4, oy + 3.4 + v * 1.4, oz + 1.9 + w * 1.4, 2) - 0.47) * warp;
+          push[k + 2] = (n3(ox + 2.3 + u * 1.4, oy + 9.6 + v * 1.4, oz + 5.2 + w * 1.4, 2) - 0.47) * warp;
+        }
+      }
+    }
     const rho = new Float32Array(plane * D);
+    const halo = new Float32Array(plane * D);
     for (let z = 0; z < D; z++) {
       const w = (z + 0.5) * dz - 1;
       for (let y = 0; y < N; y++) {
         const v = (y + 0.5) * px - 1;
+        const gy = Math.floor(y / G); const fy = (y - gy * G) / G;
         for (let x = 0; x < N; x++) {
           const u = (x + 0.5) * px - 1;
           if (shape(u, v, w) < -reach) continue;
-          const wu = u + (n3(ox + u * 1.4, oy + v * 1.4, oz + w * 1.4, 2) - 0.47) * warp;
-          const wv = v + (n3(ox + 7.1 + u * 1.4, oy + 3.4 + v * 1.4, oz + 1.9 + w * 1.4, 2) - 0.47) * warp;
-          const ww = w + (n3(ox + 2.3 + u * 1.4, oy + 9.6 + v * 1.4, oz + 5.2 + w * 1.4, 2) - 0.47) * warp;
-          const s = shape(wu, wv, ww) + (n3(ox + 40 + wu * 3, oy + wv * 3, oz + ww * 3, 5) - 0.47) * bump;
-          if (s <= 0) continue;
+          const gx = Math.floor(x / G); const fx = (x - gx * G) / G;
+          const k00 = ((z * M + gy) * M + gx) * 3; const k10 = k00 + 3; const k01 = k00 + M * 3; const k11 = k01 + 3;
+          const a00 = (1 - fx) * (1 - fy); const a10 = fx * (1 - fy); const a01 = (1 - fx) * fy; const a11 = fx * fy;
+          const wu = u + push[k00] * a00 + push[k10] * a10 + push[k01] * a01 + push[k11] * a11;
+          const wv = v + push[k00 + 1] * a00 + push[k10 + 1] * a10 + push[k01 + 1] * a01 + push[k11 + 1] * a11;
+          const ww = w + push[k00 + 2] * a00 + push[k10 + 2] * a10 + push[k01 + 2] * a01 + push[k11 + 2] * a11;
+          let s = shape(wu, wv, ww) + (n3(ox + 40 + wu * 3, oy + wv * 3, oz + ww * 3, 4) - 0.47) * bump;
+          // Striations along the flow: the gas boiled off the lit face streams away from the light
+          // (Mizuta et al. 2006), so the fine structure is drawn out along it. Noise stretched along
+          // that direction, its ridges sharpened, lays strands through the gas and frays its edge a little.
+          let strands = 1;
+          if (look.streak && s > -0.1) {
+            const ridge = clamp(1 - Math.abs(n3(ox + 80 + wu * 1.1, oy + wv * 7, oz + ww * 7, 3) - 0.47) * 4);
+            s += (ridge ** 6 - 0.15) * look.streak * 0.12;
+            strands = 1 - look.streak * (1 - ridge ** 3);
+          }
           const edge = clamp((1 - Math.max(Math.abs(u), Math.abs(v))) * 7) * clamp((u + 1.05) * 2.2);
-          rho[z * plane + y * N + x] = clamp(s / look.soft) ** 0.8 * edge;
+          const i = z * plane + y * N + x;
+          if (s > 0) rho[i] = clamp(s / look.soft) ** 0.8 * strands * edge;
+          // Just outside: a thin halo of gas boiling off the surface, which glows where the light reaches it.
+          else if (look.haloGain) halo[i] = Math.exp(s / 0.05) * edge;
         }
       }
+      if (z % 3 === 2) await breathe();
     }
     // The core's light at each point, after the gas between it and the core has taken its share.
     const light = new Float32Array(plane * D);
@@ -299,34 +385,47 @@
         let depth = 0;
         for (let x = N - 1; x >= 0; x--) {
           const i = z * plane + y * N + x;
-          if (!rho[i]) continue;
           light[i] = Math.exp(-depth);
           depth += rho[i] * px * look.sigmaLight;
         }
       }
     }
-    const absorb = canvas(N, N); const emit = canvas(N, N);
-    const ga = absorb.getContext('2d'); const ge = emit.getContext('2d');
-    const ia = ga.createImageData(N, N); const ie = ge.createImageData(N, N);
     const { rim, body, dark } = look;
+    const cool = look.halo || rim;
+    // Light added (red, green, blue) and light let through, per pixel.
+    const glow = new Float32Array(plane * 3);
+    const cover = new Float32Array(plane);
     for (let i = 0; i < plane; i++) {
-      let through = 1; let lit = 0; let own = 0;
+      let through = 1; let lit = 0; let own = 0; let boil = 0;
       for (let z = 0; z < D; z++) {
         const k = z * plane + i;
         const r = rho[k];
+        if (halo[k]) boil += through * halo[k] * light[k] * dz;
         if (!r) continue;
         lit += through * r * light[k] * look.sigmaLight * dz;
-        own += through * r * dz;
+        own += through * r * (0.3 + 0.7 * light[k]) * dz;
         through *= Math.exp(-look.sigmaView * r * dz);
       }
       const fl = 1 - Math.exp(-lit * look.rimGain);
       const fo = 1 - Math.exp(-own * look.bodyGain);
-      const cr = rim[0] * fl + body[0] * fo; const cg = rim[1] * fl + body[1] * fo; const cb = rim[2] * fl + body[2] * fo;
+      const fh = 1 - Math.exp(-boil * (look.haloGain || 0));
+      for (let c = 0; c < 3; c++) glow[i * 3 + c] = rim[c] * fl + body[c] * fo + cool[c] * fh;
+      cover[i] = 1 - through;
+    }
+    // The volume is marched at a lower resolution, which costs far less, then enlarged and sharpened.
+    const S = N * 2;
+    const big = sharpen(enlarge(glow, N, 3), S, 3, look.sharpen);
+    const bigCover = sharpen(enlarge(cover, N, 1), S, 1, look.sharpen);
+    const absorb = canvas(S, S); const emit = canvas(S, S);
+    const ga = absorb.getContext('2d'); const ge = emit.getContext('2d');
+    const ia = ga.createImageData(S, S); const ie = ge.createImageData(S, S);
+    for (let i = 0; i < S * S; i++) {
+      const cr = big[i * 3]; const cg = big[i * 3 + 1]; const cb = big[i * 3 + 2];
       const a = Math.min(1, Math.max(cr, cg, cb) / 255);
       const j = i * 4;
       if (a > 0) { ie.data[j] = cr / a; ie.data[j + 1] = cg / a; ie.data[j + 2] = cb / a; ie.data[j + 3] = a * 255; }
       ia.data[j] = dark[0]; ia.data[j + 1] = dark[1]; ia.data[j + 2] = dark[2];
-      ia.data[j + 3] = (1 - through) * 255;
+      ia.data[j + 3] = clamp(bigCover[i]) * 255;
     }
     ga.putImageData(ia, 0, 0); ge.putImageData(ie, 0, 0);
     return { absorb, emit };
@@ -362,83 +461,96 @@
     return c;
   };
 
-  // Lets the page get on with other work between the slower steps of building the scene.
-  const breathe = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+  // The brightness of each pixel of an RGBA image.
+  const brightness = (px, w, h) => {
+    const luma = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) luma[i] = px[i * 4] * 0.3 + px[i * 4 + 1] * 0.59 + px[i * 4 + 2] * 0.11;
+    return luma;
+  };
+
+  // An unsharp mask on rows from..to of an RGBA image, in place: each pixel's brightness is pushed
+  // away from the blur of its neighbours', and the difference added to each colour. The brightness is
+  // read from a copy taken before any change, so the result doesn't feed back into itself.
+  const unsharp = (px, w, h, amount, luma, from = 0, to = h) => {
+    const at = (x, y) => luma[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
+    for (let y = from; y < to; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = at(x, y);
+        const blur = (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1)
+          + 2 * at(x - 1, y) + 4 * v + 2 * at(x + 1, y)
+          + at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) / 16;
+        const lift = (v - blur) * amount;
+        const i = (y * w + x) * 4;
+        px[i] += lift; px[i + 1] += lift; px[i + 2] += lift;
+      }
+    }
+  };
+
+  // A worker that runs the unsharp mask off the page's own thread. Returns null where workers
+  // can't be made, as on sites whose security policy forbids them.
+  const sharpenWorker = () => {
+    try {
+      const code = `const brightness = ${brightness.toString()};
+        const unsharp = ${unsharp.toString()};
+        onmessage = (e) => {
+          const { data, w, h, amount } = e.data;
+          const px = new Uint8ClampedArray(data);
+          unsharp(px, w, h, amount, brightness(px, w, h));
+          postMessage({ data: px.buffer, w, h }, [px.buffer]);
+        };`;
+      return new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+    } catch (e) {
+      return null;
+    }
+  };
 
   // The galaxy, in world units: a disc of radius about 1 in the x-z plane, with two spiral arms.
-  const buildScene = async () => {
+  // Everything is placed at once; the volume clouds are slow to build, so their sprites are filled
+  // in afterwards (see growClouds), and each cloud shows as soon as its sprite is ready.
+  const buildScene = () => {
     const rand = random(settings.seed);
     // The noise draws on its own stream of the seed, so changing it doesn't move the rest of the sky.
     const fbm = noiseField(random(settings.seed ^ 0x85ebca6b));
-    const n3 = noiseField3(random(settings.seed ^ 0x27d4eb2f));
-    // So do the shapes of the volume clouds.
-    const shapeRand = random(settings.seed ^ 0x9e3779b9);
+    // So do the turns of the clouds.
+    const flipRand = random(settings.seed ^ 0x165667b1);
     const gauss = () => (rand() + rand() + rand() - 1.5) / 1.5;
     const armAngle = (r) => Math.floor(rand() * 2) * Math.PI + r * 2.6 + gauss() * 0.35;
     const c = settings.colors;
 
-    const sprites = {};
+    // Sprites for each kind of cloud; the volume ones start empty.
+    const sprites = { old: Array(5).fill(null), young: Array(5).fill(null), forming: Array(4).fill(null), dust: Array(4).fill(null), nova: Array(3).fill(null) };
     // A wispy haze behind everything.
-    sprites.diffusing = [cloudSprite(fbm, rand, c.diffusing), cloudSprite(fbm, rand, c.diffusing)];
-    // The clouds are volumes lit by the core. Their glowing skins take on its warm light.
-    const starlight = mix(rgb(c.star_birth), [255, 240, 220], 0.4);
-    const dark = mix(rgb(c.glow), rgb(c.star_birth), 0.06).map((v) => Math.round(v * 0.6));
-    const gas = (hex, warmth) => ({
-      size: 96, depth: 12, warp: 0.6, bump: 0.5, soft: 0.1, sigmaLight: 20, sigmaView: 4,
-      rimGain: 0.6, bodyGain: 0.35, rim: mix(rgb(hex), starlight, warmth), body: rgb(hex), dark,
-    });
-    for (const [role, warmth] of [['old', 0.45], ['young', 0.4], ['forming', 0.55]]) {
-      sprites[role] = [];
-      for (let i = 0; i < 2; i++) {
-        sprites[role].push(volumeCloud(n3, shapeRand, { ...gas(c[role], warmth), shape: clumpShape(shapeRand) }));
-        await breathe();
-      }
-    }
-    // Dust lanes: dark, thick with dust, lit in the Star Birth colour where the core's light reaches them.
-    sprites.dust = [];
-    for (let i = 0; i < 3; i++) {
-      sprites.dust.push(volumeCloud(n3, shapeRand, {
-        size: 96, depth: 12, warp: 0.5, bump: 0.45, soft: 0.08, sigmaLight: 30, sigmaView: 10,
-        rimGain: 0.5, bodyGain: 0.3, rim: mix(rgb(c.star_birth), [255, 236, 200], 0.25), body: dark, dark,
-        shape: laneShape(shapeRand),
-      }));
-      await breathe();
-    }
-    // Birth clouds: pillars and globules of gas in the Star Birth colour, their skins a pale gold.
-    const birthColor = rgb(c.star_birth);
-    sprites.nova = [];
-    for (let i = 0; i < 3; i++) {
-      sprites.nova.push(volumeCloud(n3, shapeRand, {
-        size: 176, depth: 14, warp: 0.5, bump: 0.4, soft: 0.1, sigmaLight: 22, sigmaView: 5,
-        rimGain: 1.2, bodyGain: 0.4, rim: mix(birthColor, [255, 244, 200], 0.7),
-        body: birthColor.map((v) => v * 0.35), dark: birthColor.map((v) => Math.round(v * 0.2)),
-        shape: pillarShape(shapeRand),
-      }));
-      await breathe();
-    }
+    sprites.diffusing = [cloudSprite(fbm, rand, c.diffusing, 192), cloudSprite(fbm, rand, c.diffusing, 192)];
     sprites.birth = glowSprite(c.star_birth, 48, 0.12);
     sprites.stars = SPECTRAL.map(([hex]) => glowSprite(hex));
     sprites.spikes = SPECTRAL.map(([hex]) => [spikeSprite(hex), spikeSprite(hex, 128, true)]);
 
     const clouds = [];
     // The haze adds light; each volume cloud dims what is behind it by its depth, then adds its glow.
-    const addClouds = (role, count, rMin, rMax, sMin, sMax, alpha, onArm, shade = 0) => {
-      const list = sprites[role];
+    const cloud = (role, r, a, y, size, alpha, shade) => clouds.push({
+      r, a, y, size, alpha: alpha * (0.7 + rand() * 0.3), shade,
+      role, pick: Math.floor(rand() * sprites[role].length), haze: role === 'diffusing',
+      flip: flipRand() < 0.5 ? -1 : 1,
+    });
+    for (let i = 0; i < 12; i++) {
+      cloud('diffusing', 0.3 + rand() * 0.9, rand() * Math.PI * 2, gauss() * 0.08, 0.9 + rand() * 0.5, 0.18, 0);
+    }
+    // The volume clouds come in complexes: clumps gathered round a centre on an arm, clumps within
+    // clumps (Combes 1998). Many small clouds rather than a few large ones keep their detail near the
+    // screen's own.
+    const complexes = (role, count, members, rMin, rMax, spread, sMin, sMax, alpha, shade) => {
       for (let i = 0; i < count; i++) {
-        const r = rMin + rand() * (rMax - rMin);
-        clouds.push({
-          r, a: onArm ? armAngle(r) : rand() * Math.PI * 2, y: gauss() * 0.08,
-          size: sMin + rand() * (sMax - sMin), alpha: alpha * (0.7 + rand() * 0.3), shade,
-          sprite: list[Math.floor(rand() * list.length)], haze: role === 'diffusing',
-          flip: shapeRand() < 0.5 ? -1 : 1,
-        });
+        const r0 = rMin + rand() * (rMax - rMin); const a0 = armAngle(r0); const y0 = gauss() * 0.06;
+        for (let j = 0; j < members; j++) {
+          const r = Math.max(0.08, r0 + gauss() * spread);
+          cloud(role, r, a0 + (gauss() * spread) / r0, y0 + gauss() * spread * 0.4, sMin + rand() * (sMax - sMin), alpha, shade);
+        }
       }
     };
-    addClouds('diffusing', 12, 0.3, 1.2, 0.9, 1.4, 0.18, false);
-    addClouds('old', 16, 0.45, 1.0, 0.45, 0.75, 0.4, true, 0.5);
-    addClouds('young', 18, 0.12, 0.7, 0.35, 0.6, 0.45, true, 0.5);
-    addClouds('dust', 9, 0.2, 0.9, 0.3, 0.6, 0.9, true, 0.95);
-    addClouds('forming', 12, 0.15, 0.75, 0.15, 0.3, 0.6, true, 0.4);
+    complexes('old', 14, 7, 0.45, 1.0, 0.09, 0.13, 0.24, 0.45, 0.5);
+    complexes('young', 16, 7, 0.12, 0.7, 0.08, 0.11, 0.21, 0.5, 0.5);
+    complexes('dust', 6, 3, 0.2, 0.9, 0.06, 0.14, 0.26, 0.9, 0.95);
+    complexes('forming', 10, 3, 0.15, 0.75, 0.04, 0.07, 0.13, 0.6, 0.4);
 
     const births = Array.from({ length: 6 }, () => {
       const r = 0.2 + rand() * 0.5;
@@ -452,8 +564,8 @@
     const novas = Array.from({ length: 4 }, (_, i) => {
       const r = 0.25 + rand() * 0.35;
       return {
-        r, a: (i / 4) * Math.PI * 2 + rand() * 0.9, y: gauss() * 0.05, size: 0.1 + rand() * 0.08,
-        alpha: 0.8 + rand() * 0.2, sprite: sprites.nova[Math.floor(rand() * 3)], flip: rand() < 0.5 ? -1 : 1,
+        r, a: (i / 4) * Math.PI * 2 + rand() * 0.9, y: gauss() * 0.05, size: 0.15 + rand() * 0.1,
+        alpha: 0.8 + rand() * 0.2, role: 'nova', pick: Math.floor(rand() * 3), flip: rand() < 0.5 ? -1 : 1,
       };
     });
 
@@ -516,21 +628,99 @@
     return { sprites, clouds, births, novas, stars, constellations, field };
   };
 
-  let scene = null;
-  let building = null;
+  // Builds the volume clouds' sprites, one at a time and in short steps so the page stays responsive,
+  // birth clouds first. Each cloud appears as soon as its sprite is ready.
+  const growClouds = async (sprites) => {
+    const n3 = noiseField3(random(settings.seed ^ 0x27d4eb2f));
+    const shapeRand = random(settings.seed ^ 0x9e3779b9);
+    const c = settings.colors;
+    // The core's light, which the clouds' glowing skins take on, and the cool glow of the gas boiling
+    // off them.
+    const starlight = mix(rgb(c.star_birth), [255, 240, 220], 0.4);
+    const boiling = mix(rgb(c.young), [200, 228, 255], 0.45);
+    const dark = mix(rgb(c.glow), rgb(c.star_birth), 0.06).map((v) => Math.round(v * 0.6));
+    const birthColor = rgb(c.star_birth);
+    const jobs = [];
+    // Birth clouds: pillars and globules of gas in the Star Birth colour, their skins a pale gold.
+    for (let i = 0; i < 3; i++) {
+      jobs.push(['nova', i, {
+        size: 144, depth: 16, sharpen: 1.2, warp: 0.5, bump: 0.4, streak: 0.3, soft: 0.1, sigmaLight: 22, sigmaView: 4,
+        rimGain: 1.2, bodyGain: 0.6, haloGain: 1.6, rim: mix(birthColor, [255, 244, 200], 0.7),
+        body: birthColor.map((v) => v * 0.45), halo: boiling, dark: birthColor.map((v) => Math.round(v * 0.2)),
+        shape: pillarShape(shapeRand),
+      }]);
+    }
+    // Dust lanes: dark, thick with dust, lit in the Star Birth colour where the core's light reaches them.
+    for (let i = 0; i < 4; i++) {
+      jobs.push(['dust', i, {
+        size: 96, depth: 12, sharpen: 1.2, warp: 0.5, bump: 0.45, streak: 0.4, soft: 0.08, sigmaLight: 30, sigmaView: 10,
+        rimGain: 0.5, bodyGain: 0.3, haloGain: 0.6, rim: mix(birthColor, [255, 236, 200], 0.25), body: dark,
+        halo: birthColor, dark, shape: laneShape(shapeRand),
+      }]);
+    }
+    for (const [role, warmth] of [['young', 0.4], ['old', 0.45], ['forming', 0.55]]) {
+      for (let i = 0; i < sprites[role].length; i++) {
+        jobs.push([role, i, {
+          size: 88, depth: 12, sharpen: 1.2, warp: 0.6, bump: 0.5, streak: 0.4, soft: 0.1, sigmaLight: 20, sigmaView: 4,
+          rimGain: 0.6, bodyGain: 0.35, haloGain: 0.9, rim: mix(rgb(c[role]), starlight, warmth), body: rgb(c[role]),
+          halo: mix(rgb(c[role]), [200, 228, 255], 0.35), dark, shape: clumpShape(shapeRand),
+        }]);
+      }
+    }
+    for (const [role, i, look] of jobs) {
+      const sprite = await volumeCloud(n3, shapeRand, look);
+      sprite.born = performance.now();
+      sprites[role][i] = sprite;
+      await breathe();
+    }
+  };
 
-  const start = async (layer) => {
+  let scene = null;
+
+  const start = (layer) => {
     const view = layer.querySelector('canvas.constellation');
     const gas = layer.querySelector('canvas.constellation-gas');
     const field = layer.querySelector('canvas.constellation-field');
     const near = layer.querySelector('canvas.constellation-near');
     if (!view || !gas || !field || !near) return;
-    building = building || buildScene();
-    scene = await building;
+    if (!scene) {
+      scene = buildScene();
+      growClouds(scene.sprites);
+    }
     const ctx = view.getContext('2d');
     const gctx = gas.getContext('2d');
     const nebula = canvas(1, 1);
     const nctx = nebula.getContext('2d');
+    // The gas, copied to the gas canvas's size, then sharpened, in a worker where the page allows
+    // one, so the drawing never waits for it; otherwise a band of rows each frame.
+    const big = canvas(1, 1);
+    const bctx = big.getContext('2d', { willReadFrequently: true });
+    let ready = null; let soft = null; let softLuma = null; let sharpRow = 0; let busy = false;
+    const worker = sharpenWorker();
+    if (worker) {
+      worker.onmessage = (e) => { ready = new ImageData(new Uint8ClampedArray(e.data.data), e.data.w, e.data.h); busy = false; };
+      worker.onerror = () => { worker.terminate(); workerFailed = true; busy = false; };
+    }
+    let workerFailed = !worker;
+    const sharpenGas = () => {
+      const w = big.width; const h = big.height;
+      bctx.drawImage(nebula, 0, 0, w, h);
+      const image = bctx.getImageData(0, 0, w, h);
+      if (!workerFailed) {
+        if (busy) return;
+        busy = true;
+        worker.postMessage({ data: image.data.buffer, w, h, amount: SHARPEN }, [image.data.buffer]);
+      } else {
+        soft = image; softLuma = brightness(image.data, w, h); sharpRow = 0;
+      }
+    };
+    const sharpenRows = (count) => {
+      if (!soft || sharpRow >= soft.height) return;
+      const end = Math.min(soft.height, sharpRow + count);
+      unsharp(soft.data, soft.width, soft.height, SHARPEN, softLuma, sharpRow, end);
+      sharpRow = end;
+      if (end === soft.height) { ready = soft; soft = null; }
+    };
     const fctx = field.getContext('2d');
     const cctx = near.getContext('2d');
     const glow = rgb(settings.colors.glow);
@@ -546,8 +736,11 @@
       if (width * height * ratio * ratio > MAX_PIXELS) ratio = Math.sqrt(MAX_PIXELS / (width * height));
       view.width = Math.max(1, Math.round(width * ratio));
       view.height = Math.max(1, Math.round(height * ratio));
-      nebula.width = gas.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
-      nebula.height = gas.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+      nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
+      nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+      big.width = gas.width = Math.max(1, Math.round(view.width * GAS_SCALE));
+      big.height = gas.height = Math.max(1, Math.round(view.height * GAS_SCALE));
+      soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
       field.width = near.width = view.width; field.height = near.height = view.height;
       fctx.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -561,6 +754,7 @@
       // A new size clears the gas canvas, so the whole gas is redrawn at once.
       const t = (performance.now() - begun) / 1000;
       for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
+      gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
       drawNear(t);
       frame = 0;
     };
@@ -598,7 +792,12 @@
       const to = Math.floor((order.length * (part + 1)) / NEBULA_EVERY);
       if (part > 0) {
         drawClouds(from, to, k);
-        if (part === NEBULA_EVERY - 1) gctx.drawImage(nebula, 0, 0);
+        if (part === NEBULA_EVERY - 1) {
+          // Show the last redraw, now sharpened, and start sharpening this one.
+          if (ready && ready.width === gas.width && ready.height === gas.height) gctx.putImageData(ready, 0, 0);
+          ready = null;
+          sharpenGas();
+        }
         return;
       }
       nctx.globalCompositeOperation = 'source-over';
@@ -614,6 +813,9 @@
 
     // A volume cloud is turned so the side its light comes from faces the bright core.
     const drawVolume = (g, sprite, x, y, s, flip, alpha, shade, scale) => {
+      // A cloud whose sprite has just been built fades in.
+      const fresh = clamp((performance.now() - sprite.born) / 1500);
+      alpha *= fresh; shade *= fresh;
       const turn = Math.atan2(height / 2 - y / scale, width / 2 - x / scale);
       const cos = Math.cos(turn); const sin = Math.sin(turn);
       g.setTransform(cos, sin, -sin * flip, cos * flip, x, y);
@@ -629,12 +831,17 @@
       for (let i = from; i < to; i++) {
         const { c, p } = order[i];
         const s = c.size * p[2] * 2 * k;
+        // Clouds the camera is passing through fade away, rather than filling the view with a blur.
+        const near = clamp((focal / p[2] - 1.15) / 0.45);
+        if (near <= 0) continue;
+        const sprite = scene.sprites[c.role][c.pick];
+        if (!sprite) continue;
         if (c.haze) {
           nctx.globalCompositeOperation = 'lighter';
-          nctx.globalAlpha = c.alpha;
-          nctx.drawImage(c.sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
+          nctx.globalAlpha = c.alpha * near;
+          nctx.drawImage(sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
         } else {
-          drawVolume(nctx, c.sprite, p[0] * k, p[1] * k, s, c.flip, c.alpha, c.shade, k);
+          drawVolume(nctx, sprite, p[0] * k, p[1] * k, s, c.flip, c.alpha * near, c.shade * near, k);
           nctx.setTransform(1, 0, 0, 1, 0, 0);
         }
       }
@@ -649,15 +856,17 @@
       cctx.clearRect(0, 0, near.width, near.height);
       scene.novas.forEach((n) => {
         const p = project(n.r, n.a, n.y, t);
-        if (!p) return;
-        drawVolume(cctx, n.sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio);
+        const sprite = scene.sprites.nova[n.pick];
+        if (!p || !sprite) return;
+        drawVolume(cctx, sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio);
       });
     };
 
     const draw = (now) => {
       const t = (now - begun) / 1000;
-      if (frame % NEBULA_EVERY === 3) drawNear(t);
+      if (frame % NEAR_EVERY === 3) drawNear(t);
       drawNebula(t, frame % NEBULA_EVERY);
+      sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
       frame++;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
