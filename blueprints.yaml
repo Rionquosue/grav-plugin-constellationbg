@@ -1,7 +1,7 @@
 name: Constellation Background
 slug: constellationbg
 type: plugin
-version: 0.1.1
+version: 0.1.2
 description: A live HTML, CSS and JS background you pick with the media picker, like a background image.
 icon: star
 author:

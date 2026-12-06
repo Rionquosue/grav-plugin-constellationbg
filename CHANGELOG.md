@@ -1,4 +1,5 @@
-# Unreleased
+# v0.1.2
+## 12/05/2026
 
 1. [](#bugfix)
     * The gas no longer ticks about once a second: each redraw used to flash in for one frame before fading in, and the hand-over between redraws held or jumped for a frame
