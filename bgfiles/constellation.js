@@ -740,20 +740,36 @@
 
   // A worker that builds the clouds off the page's own thread, posting each as it is done. Null where
   // workers can't be made.
-  const cloudWorker = () => {
+  // Workers that build clouds off the page's own thread, as a pool: each makes the plan once, draws
+  // every job's three noise offsets in the serial order (so any job comes out exactly as the serial
+  // build makes it), then builds the jobs it is given one at a time. Empty where workers can't be made.
+  const cloudWorkers = (count) => {
+    const code = `${CLOUD_CODE}
+      let plan = null; let offsets = null;
+      onmessage = async (e) => {
+        const d = e.data;
+        if (d.plan) {
+          plan = cloudPlan(d.seed, d.colors, d.counts, d.detail);
+          offsets = plan.jobs.map(() => [plan.shapeRand(), plan.shapeRand(), plan.shapeRand()]);
+          postMessage({ keys: plan.jobs.map(([role, i]) => role + ':' + i) });
+          return;
+        }
+        const [role, i, look] = plan.jobs[d.job];
+        const o = offsets[d.job]; let n = 0;
+        const px = await volumePixels(plan.n3, () => o[n++], look, () => null);
+        postMessage({ role, i, px }, [px.absorb.buffer, px.emit.buffer, px.cover.buffer]);
+      };`;
+    let url = null;
+    const workers = [];
     try {
-      const code = `${CLOUD_CODE}
-        onmessage = async (e) => {
-          const { seed, colors, counts, detail, skip } = e.data;
-          await generateClouds(seed, colors, counts, detail, new Set(skip), () => null, (role, i, px) => {
-            postMessage({ role, i, px }, [px.absorb.buffer, px.emit.buffer, px.cover.buffer]);
-          });
-          postMessage({ done: true });
-        };`;
-      return new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+      url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      for (let k = 0; k < count; k++) workers.push(new Worker(url));
     } catch (e) {
-      return null;
+      workers.forEach((w) => w.terminate());
+      workers.length = 0;
     }
+    if (url) URL.revokeObjectURL(url);
+    return workers;
   };
 
   // Clouds kept between visits, in IndexedDB, under the builder's hash, the seed and the colours.
@@ -834,16 +850,45 @@
     if (have.size === total) return;
     const made = (role, i, px) => { cache.put(`${role}:${i}`, px); place(role, i, px); };
     const onPage = () => generateClouds(seed, colors, counts, detail, new Set(have), breathe, made);
-    const worker = cloudWorker();
-    if (!worker) { await onPage(); return; }
+    // A few workers, leaving a core for the page; the clouds missing are handed out in the plan's order
+    // (birth clouds first), each to the next worker free.
+    const cores = navigator.hardwareConcurrency || 2;
+    const workers = cloudWorkers(Math.max(1, Math.min(4, cores - 1, total - have.size)));
+    if (!workers.length) { await onPage(); return; }
     await new Promise((resolve) => {
-      worker.onmessage = (e) => {
-        if (e.data.done) { worker.terminate(); resolve(); return; }
-        made(e.data.role, e.data.i, e.data.px);
+      let queue = null; let busy = 0; let failed = false;
+      const finish = () => { workers.forEach((w) => w.terminate()); resolve(); };
+      const next = (w) => {
+        const job = queue.shift();
+        if (job === undefined) { if (busy === 0) finish(); return; }
+        busy += 1;
+        w.postMessage({ job });
       };
-      // If the worker fails, the page builds whatever it hadn't finished.
-      worker.onerror = (e) => { e.preventDefault(); worker.terminate(); onPage().then(resolve); };
-      worker.postMessage({ seed, colors, counts, detail, skip: [...have] });
+      workers.forEach((w) => {
+        w.onmessage = (e) => {
+          if (failed) return;
+          if (e.data.keys) {
+            // The plan's jobs, from the first worker to make it: those not kept, in order.
+            if (!queue) {
+              queue = e.data.keys.map((key, k) => [key, k]).filter(([key]) => !have.has(key)).map(([, k]) => k);
+              workers.forEach(next);
+            }
+            return;
+          }
+          busy -= 1;
+          made(e.data.role, e.data.i, e.data.px);
+          next(w);
+        };
+        // If a worker fails, the page builds whatever isn't finished.
+        w.onerror = (e) => {
+          e.preventDefault();
+          if (failed) return;
+          failed = true;
+          workers.forEach((x) => x.terminate());
+          onPage().then(resolve);
+        };
+        w.postMessage({ plan: true, seed, colors, counts, detail });
+      });
     });
   };
 
