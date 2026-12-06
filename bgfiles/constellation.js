@@ -604,31 +604,43 @@
     });
 
     // Constellations: a star and its nearest neighbours, joined by their shortest connecting lines.
+    // The nearest are picked by keeping the closest few in order while passing over the stars once
+    // (ties go to the earlier star), on squared distances between positions worked out once.
     const constellations = [];
-    const taken = new Set();
-    const position = (s) => [s.r * Math.cos(s.a), s.y, s.r * Math.sin(s.a)];
-    const gap = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+    const taken = new Uint8Array(stars.length);
+    const xs = new Float64Array(stars.length); const ys = new Float64Array(stars.length); const zs = new Float64Array(stars.length);
+    stars.forEach((s, i) => { xs[i] = s.r * Math.cos(s.a); ys[i] = s.y; zs[i] = s.r * Math.sin(s.a); });
+    const gap2 = (i, j) => {
+      const dx = xs[i] - xs[j]; const dy = ys[i] - ys[j]; const dz = zs[i] - zs[j];
+      return dx * dx + dy * dy + dz * dz;
+    };
+    const best = new Int32Array(6); const bestGap = new Float64Array(6);
     stars.forEach((anchor, index) => {
-      if (taken.has(index) || rand() > 0.12) return;
-      const p = position(anchor);
-      const near = stars.map((s, i) => [i, gap(p, position(s))])
-        .filter(([i]) => !taken.has(i))
-        .sort((x, y) => x[1] - y[1])
-        .slice(0, 4 + Math.floor(rand() * 3))
-        .map(([i]) => i);
+      if (taken[index] || rand() > 0.12) return;
+      const want = 4 + Math.floor(rand() * 3);
+      let count = 0;
+      for (let i = 0; i < stars.length; i++) {
+        if (taken[i]) continue;
+        const d = gap2(index, i);
+        if (count === want && d >= bestGap[count - 1]) continue;
+        let k = count < want ? count++ : count - 1;
+        while (k > 0 && bestGap[k - 1] > d) { best[k] = best[k - 1]; bestGap[k] = bestGap[k - 1]; k--; }
+        best[k] = i; bestGap[k] = d;
+      }
+      const near = Array.from(best.subarray(0, count));
       if (near.length < 3) return;
-      near.forEach((i) => taken.add(i));
+      near.forEach((i) => { taken[i] = 1; });
       const edges = [];
       const joined = [near[0]];
       while (joined.length < near.length) {
-        let best = null;
+        let link = null;
         joined.forEach((i) => near.forEach((j) => {
           if (joined.includes(j)) return;
-          const d = gap(position(stars[i]), position(stars[j]));
-          if (!best || d < best[2]) best = [i, j, d];
+          const d = gap2(i, j);
+          if (!link || d < link[2]) link = [i, j, d];
         }));
-        edges.push([best[0], best[1]]);
-        joined.push(best[1]);
+        edges.push([link[0], link[1]]);
+        joined.push(link[1]);
       }
       constellations.push({ members: near, edges, level: 0 });
     });
