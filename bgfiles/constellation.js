@@ -26,10 +26,12 @@
   const SHARPEN = 1.2;
   // The camera drifts slowly, so nearer clouds and stars slide past farther ones.
   const DRIFT = 0.06;
-  // The opening: a singularity holds until the clouds are built, then collapses and bursts out.
-  // Moving to another page of the site starts the script afresh, so the galaxy's clock is kept for the
-  // session, and once the opening has played, later pages show the galaxy straight away.
-  const CLOCK_KEY = 'constellationbg:clock'; const OPENED_KEY = 'constellationbg:opened';
+  // The opening: a singularity holds until the clouds are built, then collapses and bursts out. It
+  // plays every time the script starts (each full page load). A galaxy mounted again while the script
+  // is still running, as on a site that swaps pages in place, shows straight away. The galaxy's clock
+  // is kept for the session, so it carries on turning from where the last page left it.
+  const CLOCK_KEY = 'constellationbg:clock';
+  let openingPlayed = false; // in this run of the script
   const session = {
     get: (key) => { try { return window.sessionStorage.getItem(key); } catch (e) { return null; } },
     set: (key, value) => { try { window.sessionStorage.setItem(key, value); } catch (e) { /* not allowed */ } },
@@ -1198,9 +1200,9 @@
     let loadedAt = null; let collapseAt = null; let opened = false;
     Promise.race([scene.ready, new Promise((resolve) => { setTimeout(resolve, HOLD_MAX_MS); })])
       .then(() => { loadedAt = performance.now(); });
-    // A later page of the session: no opening. The galaxy shows at once, and the clouds, kept from the
-    // last page, are drawn in full the moment they are loaded.
-    const returning = session.get(OPENED_KEY) === '1';
+    // A galaxy mounted again after the opening has played in this run of the script: no opening. The
+    // galaxy shows at once, and the clouds are drawn in full the moment they are ready.
+    const returning = openingPlayed;
     let marked = returning;
     if (returning) {
       collapseAt = -Infinity;
@@ -1383,7 +1385,7 @@
         }
       }
       const b = clamp((since - collapseMs) / burstMs);
-      if (b >= 1 && !marked) { marked = true; session.set(OPENED_KEY, '1'); }
+      if (b >= 1 && !marked) { marked = true; openingPlayed = true; }
       const flying = !still && b < 1;
       if (still) showGalaxy(b);
       if (flying) {
