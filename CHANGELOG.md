@@ -1,3 +1,9 @@
+# Unreleased
+
+1. [](#bugfix)
+    * The gas no longer ticks about once a second: each redraw used to flash in for one frame before fading in, and the hand-over between redraws held or jumped for a frame
+    * The birth clouds glide at the full frame rate instead of stepping a few times a second, and cost less to draw
+
 # v0.1.1
 ## 12/05/2026
 
