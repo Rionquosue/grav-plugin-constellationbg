@@ -1,6 +1,7 @@
 // Replaces every background that uses the Constellation marker image with the live background
 // from bgfiles/, sized to fill it. The renderer is fetched only when the page uses the marker; once
-// it has loaded, each mounted layer gets a `constellationbg:mount` event.
+// it has loaded, each mounted layer gets a `constellationbg:mount` event. A `constellationbg:scan` event
+// on the document scans again, for sites that swap pages in place.
 (() => {
   const config = window.ConstellationBG;
   if (!config || !config.marker) return;
@@ -46,23 +47,66 @@
     return el;
   };
 
-  const found = [];
-  document.querySelectorAll('body, body *').forEach((host) => {
-    if (host.classList.contains('constellationbg') || host.closest('.constellationbg')) return;
-    if (usesMarker(getComputedStyle(host).backgroundImage)) found.push([host, null]);
-    ['::before', '::after'].forEach((pseudo) => {
-      if (usesMarker(getComputedStyle(host, pseudo).backgroundImage)) found.push([host, pseudo]);
-    });
-  });
+  const HOST_CLASS = { null: 'constellationbg-host', '::before': 'constellationbg-host--before', '::after': 'constellationbg-host--after' };
+  // Whether the host's background (or its pseudo-element's) is the marker. The host class hides the
+  // marker once a layer is in, so it is taken off while the page's own style is read.
+  const stillUsesMarker = (host, pseudo) => {
+    const name = HOST_CLASS[pseudo];
+    const had = host.classList.contains(name);
+    if (had) host.classList.remove(name);
+    const uses = usesMarker(getComputedStyle(host, pseudo).backgroundImage);
+    if (had) host.classList.add(name);
+    return uses;
+  };
 
-  if (!found.length) return;
-  // The layers go in at once (black until drawn); the renderer starts them when it has loaded.
-  const layers = found.map(([host, pseudo]) => (pseudo ? mountOnPseudo(host, pseudo) : mountOnElement(host)));
-  const mount = () => layers.forEach((el) => el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true })));
-  if (window.ConstellationBGRenderer) { mount(); return; }
-  const script = document.createElement('script');
-  script.src = config.renderer;
-  script.async = true;
-  script.addEventListener('load', mount);
-  document.head.append(script);
+  // Mounted layers, so a later scan (after the page's content or style is swapped) can keep, add or
+  // remove them. A removed layer's renderer stops on its own once the layer is out of the page.
+  let mounted = [];
+  let renderer = null;
+
+  const unmount = ({ host, pseudo, el }) => {
+    el.remove();
+    host.classList.remove(HOST_CLASS[pseudo]);
+  };
+
+  const loadRenderer = () => {
+    if (window.ConstellationBGRenderer) return Promise.resolve();
+    renderer ??= new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = config.renderer;
+      script.async = true;
+      script.addEventListener('load', resolve);
+      document.head.append(script);
+    });
+    return renderer;
+  };
+
+  const scan = () => {
+    mounted = mounted.filter((m) => {
+      const keep = m.host.isConnected && m.el.isConnected && stillUsesMarker(m.host, m.pseudo);
+      if (!keep) unmount(m);
+      return keep;
+    });
+
+    const found = [];
+    document.querySelectorAll('body, body *').forEach((host) => {
+      if (host.classList.contains('constellationbg') || host.closest('.constellationbg')) return;
+      [null, '::before', '::after'].forEach((pseudo) => {
+        if (mounted.some((m) => m.host === host && m.pseudo === pseudo)) return;
+        if (usesMarker(getComputedStyle(host, pseudo).backgroundImage)) found.push([host, pseudo]);
+      });
+    });
+    if (!found.length) return;
+
+    // The layers go in at once (black until drawn); the renderer starts them when it has loaded.
+    const added = found.map(([host, pseudo]) => ({ host, pseudo, el: pseudo ? mountOnPseudo(host, pseudo) : mountOnElement(host) }));
+    mounted.push(...added);
+    loadRenderer().then(() => added.forEach(({ el }) => {
+      if (el.isConnected) el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true }));
+    }));
+  };
+
+  scan();
+  // A site that swaps pages in place dispatches this on the document after each swap.
+  document.addEventListener('constellationbg:scan', scan);
 })();

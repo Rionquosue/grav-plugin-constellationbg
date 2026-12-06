@@ -10,6 +10,8 @@ A live HTML, CSS and JS background for [Grav](https://getgrav.org) that you pick
 
 The marker is copied again if it is deleted while the plugin is enabled. An existing file is never overwritten.
 
+A site that swaps pages in place (such as Wingspread with In-page Navigation) dispatches `constellationbg:scan` on `document` after each swap. The loader then keeps the layers that still apply, adds any new ones and removes the rest; a removed galaxy stops and saves its clock, so the next one carries on from it.
+
 ## The background
 
 A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canvas (no libraries, nothing loaded from elsewhere):

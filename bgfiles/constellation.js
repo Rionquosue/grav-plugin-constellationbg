@@ -1519,7 +1519,10 @@
       ctx.globalAlpha = 1;
     };
 
+    let stopped = false;
     const loop = (now) => {
+      // A site that swaps pages in place may take the layer out; the galaxy then stops for good.
+      if (!layer.isConnected) { stop(); return; }
       requestAnimationFrame(loop);
       if (!onScreen || document.hidden || width < 1 || height < 1) return;
       if (now - last < FRAME_MS - 1) return;
@@ -1531,13 +1534,17 @@
       const box = view.getBoundingClientRect();
       pointer.x = x - box.left; pointer.y = y - box.top; pointer.at = performance.now();
     };
-    window.addEventListener('pointermove', (e) => track(e.clientX, e.clientY), { passive: true });
-    window.addEventListener('touchmove', (e) => {
+    const onPointer = (e) => track(e.clientX, e.clientY);
+    const onTouch = (e) => {
       if (e.touches[0]) track(e.touches[0].clientX, e.touches[0].clientY);
-    }, { passive: true });
+    };
+    window.addEventListener('pointermove', onPointer, { passive: true });
+    window.addEventListener('touchmove', onTouch, { passive: true });
 
-    new ResizeObserver(resize).observe(view);
-    new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; }).observe(view);
+    const sizes = new ResizeObserver(resize);
+    sizes.observe(view);
+    const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; });
+    sight.observe(view);
     // The clock carries on from the last page, as if the galaxy had kept turning in between.
     let carried = 0;
     try {
@@ -1545,9 +1552,21 @@
       if (kept && Number.isFinite(kept.t) && Number.isFinite(kept.wall)) carried = Math.max(0, kept.t + (Date.now() - kept.wall) / 1000);
     } catch (e) { carried = 0; }
     begun = performance.now() - carried * 1000;
-    window.addEventListener('pagehide', () => {
+    const keepClock = () => {
       session.set(CLOCK_KEY, JSON.stringify({ t: (performance.now() - begun) / 1000, wall: Date.now() }));
-    });
+    };
+    window.addEventListener('pagehide', keepClock);
+    // Saves the clock (so a galaxy mounted later carries on from here) and lets go of the page.
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      keepClock();
+      window.removeEventListener('pointermove', onPointer);
+      window.removeEventListener('touchmove', onTouch);
+      window.removeEventListener('pagehide', keepClock);
+      sizes.disconnect();
+      sight.disconnect();
+    };
     resize();
     requestAnimationFrame(loop);
   };

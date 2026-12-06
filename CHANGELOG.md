@@ -1,3 +1,8 @@
+# Unreleased
+
+1. [](#new)
+    * Works with sites that swap pages in place (such as Wingspread's in-page navigation): a `constellationbg:scan` event on `document` mounts the background on new content, and a galaxy whose layer leaves the page stops and hands its clock to the next one
+
 # v0.1.2
 ## 12/05/2026
 
