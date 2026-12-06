@@ -1,6 +1,8 @@
 # Unreleased
 
 1. [](#new)
+    * WebGL2 renderer: the whole galaxy on one surface, the gas redrawn in full every frame at full resolution from clouds built at twice the resolution, so it moves smoothly and looks crisper. Used where the browser runs WebGL on a graphics card; the canvas renderer everywhere else
+    * **Renderer** setting: Automatic, WebGL or Canvas
     * Works with sites that swap pages in place (such as Wingspread's in-page navigation): a `constellationbg:scan` event on `document` mounts the background on new content, and a galaxy whose layer leaves the page stops and hands its clock to the next one
 2. [](#improved)
     * The opening plays on every full page load, instead of once per browser tab; only a galaxy mounted again while the script is still running (in-page navigation) skips it

@@ -1,6 +1,7 @@
 enabled: true
 seed: 1               # the same seed always gives the same layout
 star_birth: false     # true: star-birth regions also flare up now and then
+renderer: auto        # auto: WebGL on a GPU, else canvas; webgl: WebGL wherever available; canvas: always canvas
 colors:
   star_birth: '#E4985F'  # active star-birth regions and their flares
   forming: '#B1B2A4'     # highlights of forming gas clouds

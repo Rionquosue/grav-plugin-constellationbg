@@ -49,6 +49,15 @@ form:
         0: PLUGIN_ADMIN.DISABLED
       validate:
         type: bool
+    renderer:
+      type: select
+      label: Renderer
+      default: auto
+      help: 'Automatic draws with WebGL where the browser runs it on a graphics card, and with the canvas elsewhere. WebGL draws the whole galaxy on one surface and redraws the gas every frame.'
+      options:
+        auto: Automatic
+        webgl: WebGL (wherever available)
+        canvas: Canvas
     palette_section:
       type: section
       title: Palette

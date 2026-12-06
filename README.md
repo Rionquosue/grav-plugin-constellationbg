@@ -14,7 +14,7 @@ A site that swaps pages in place (such as Wingspread with In-page Navigation) di
 
 ## The background
 
-A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canvas (no libraries, nothing loaded from elsewhere):
+A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own WebGL2 or canvas (no libraries, nothing loaded from elsewhere):
 
 * While the clouds are being built, a singularity holds at the core: a black hole with a turning disc of gas and specks falling in. Once the clouds are ready it collapses to a point, and every cloud and star bursts out of it, swirling out to its place, seen through a soft vignette with a noisy, boiling edge that opens out past the corners. Once everything has settled the vignette is gone and no longer drawn. With reduced motion set in the browser or system, the galaxy simply fades in. The opening plays on every full page load, whenever the script starts afresh. On a site that swaps pages in place (such as Wingspread's in-page navigation) the script keeps running, so a galaxy that comes back on a later page shows straight away. Either way the galaxy carries on turning from where the last page left it, and the clouds are kept in the browser, so they are ready sooner.
 * The nebula turns and breathes very slowly, like a galaxy: a full turn takes about half an hour, so the motion only shows over minutes. The camera drifts gently too, so nearer clouds and stars slide past farther ones.
@@ -24,13 +24,16 @@ A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canva
 * Proto-stars are coloured by spectral class, from blue-white O and B stars to orange K and M stars. The brightest have a soft four-point lens flare that turns with the galaxy and swells and fades as it turns. A still field of faint distant stars, warm and cool, lies behind them.
 * Stars, star-birth glows and constellation lines are dimmed by the clouds in front of them, by how much light each cloud stops at that point, so they pass behind the clouds as well as in front.
 * Moving the pointer, or a finger, across the background highlights the nearest constellation: faint lines join its stars and they glow. The highlight fades a couple of seconds after the pointer stops.
-* It runs at up to 30 frames a second. The gas moves by at most two pixels a second, so it is drawn at half resolution, a 24th at a time, nearest last, then sharpened, in a background worker where the site allows one. Each redraw fades in over the last by the same amount every frame, so the clouds glide rather than step. The birth clouds are drawn once each and moved every frame by the browser's compositor, so they glide at the full frame rate. Nothing is drawn while the background is off screen or the tab is hidden.
+* It runs at up to 30 frames a second.
+* **With WebGL** (where the browser runs it on a graphics card) the whole galaxy is drawn on one surface. The gas is redrawn in full every frame at full resolution, from clouds built at twice the canvas renderer's resolution, so it moves smoothly and stays crisp. The first visit builds the clouds for a little longer; later visits load them from the browser.
+* **With the canvas** (everywhere else) the gas moves by at most two pixels a second, so it is drawn at half resolution, a 24th at a time, nearest last, then sharpened, in a background worker where the site allows one. Each redraw fades in over the last by the same amount every frame, so the clouds glide rather than step. The birth clouds are drawn once each and moved every frame by the browser's compositor, so they glide at the full frame rate. Nothing is drawn while the background is off screen or the tab is hidden.
 * The clouds are built in the background, birth clouds first, behind the singularity (for at most ten seconds; any still unbuilt then fade in when ready). Each is ray-marched at a lower resolution, then enlarged and sharpened, which costs far less than marching it at full size. They are built in a background worker where the site allows one (otherwise in short steps on the page), and kept in the visitor's browser (IndexedDB, about 5 MB), so later visits show them at once. The kept clouds are replaced when the seed, the palette or the cloud builder changes.
 
 ## Settings
 
 * **Seed:** the same seed always gives the same nebula and stars.
 * **Star Birth:** off, star-birth regions glow steadily; on, they also flare up now and then.
+* **Renderer:** Automatic (the default) draws with WebGL2 where the browser runs it on a graphics card, and with the canvas elsewhere. WebGL uses WebGL2 wherever the browser has it, even drawn without a graphics card, which is slow. Canvas always uses the canvas.
 * **Palette:**
   * **Star Birth** (`#E4985F`): active star-birth regions and their flares.
   * **Forming Clouds** (`#B1B2A4`): highlights of gas clouds that are forming stars.
@@ -45,7 +48,7 @@ The sky behind the nebula is always black.
 
 `bgfiles/` holds the background:
 
-* `constellation.html`: the HTML put into each background (the gas canvas, the distant-stars canvas and the stars canvas).
+* `constellation.html`: the HTML put into each background (the gas canvas, the distant-stars canvas and the stars canvas). With WebGL, the renderer adds one canvas that draws all of it, and the stars canvas only shows the opening.
 * `constellation.css`: its styles.
 * `constellation.js`: its script, fetched only on pages that use the marker. Each background layer (`.constellationbg`) gets a `constellationbg:mount` event once the script has loaded; the script starts that layer from the event.
 * `constellation.svg`: the marker image.

@@ -68,10 +68,10 @@ class ConstellationbgPlugin extends Plugin
     }
 
     /**
-     * The background's settings: the seed, Star Birth and the palette. Colours that are not
+     * The background's settings: the seed, Star Birth, the palette and the renderer. Colours that are not
      * hex colours fall back to their defaults.
      *
-     * @return array{seed: int, star_birth: bool, colors: array<string, string>}
+     * @return array{seed: int, star_birth: bool, colors: array<string, string>, renderer: string}
      */
     private function settings(): array
     {
@@ -87,6 +87,7 @@ class ConstellationbgPlugin extends Plugin
             'seed' => is_numeric($seed) ? max(0, min(4294967295, (int) $seed)) : 1,
             'star_birth' => (bool) ($config['star_birth'] ?? false),
             'colors' => $colors,
+            'renderer' => in_array($config['renderer'] ?? 'auto', ['auto', 'webgl', 'canvas'], true) ? $config['renderer'] : 'auto',
         ];
     }
 
