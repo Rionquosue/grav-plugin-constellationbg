@@ -530,7 +530,10 @@
           unsharp(px, w, h, amount, brightness(px, w, h));
           postMessage({ data: px.buffer, w, h }, [px.buffer]);
         };`;
-      return new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      const worker = new Worker(url);
+      URL.revokeObjectURL(url);
+      return worker;
     } catch (e) {
       return null;
     }
@@ -1396,7 +1399,8 @@ void main() { o = uColor; }`;
     const big = canvas(1, 1);
     const bctx = big.getContext('2d', { willReadFrequently: true });
     let ready = null; let soft = null; let softLuma = null; let sharpRow = 0; let busy = false;
-    const worker = sharpenWorker();
+    // Only the canvas renderer sharpens on the CPU.
+    const worker = gpu ? null : sharpenWorker();
     if (worker) {
       worker.onmessage = (e) => { ready = new ImageData(new Uint8ClampedArray(e.data.data), e.data.w, e.data.h); busy = false; };
       worker.onerror = () => { worker.terminate(); workerFailed = true; busy = false; };
@@ -1436,18 +1440,19 @@ void main() { o = uColor; }`;
       if (width < 1 || height < 1) return;
       ratio = Math.min(window.devicePixelRatio || 1, 1.5);
       if (width * height * ratio * ratio > MAX_PIXELS) ratio = Math.sqrt(MAX_PIXELS / (width * height));
-      view.width = Math.max(1, Math.round(width * ratio));
-      view.height = Math.max(1, Math.round(height * ratio));
-      nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
-      nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+      const dw = Math.max(1, Math.round(width * ratio)); const dh = Math.max(1, Math.round(height * ratio));
+      // With WebGL the top canvas only shows the opening, and lets go of its pixels once it is over.
+      if (!viewHidden) { view.width = dw; view.height = dh; }
       if (!gpu) {
-        const gw = Math.max(1, Math.round(view.width * GAS_SCALE)); const gh = Math.max(1, Math.round(view.height * GAS_SCALE));
+        nebula.width = Math.max(1, Math.round(dw * NEBULA_SCALE));
+        nebula.height = Math.max(1, Math.round(dh * NEBULA_SCALE));
+        const gw = Math.max(1, Math.round(dw * GAS_SCALE)); const gh = Math.max(1, Math.round(dh * GAS_SCALE));
         big.width = gw; big.height = gh;
         gasCanvases.forEach((c) => { c.width = gw; c.height = gh; });
       }
       soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
-      field.width = near.width = view.width; field.height = near.height = view.height;
+      field.width = near.width = dw; field.height = near.height = dh;
       fctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       scene.field.forEach((s) => {
         fctx.globalAlpha = s.alpha;
@@ -1457,7 +1462,7 @@ void main() { o = uColor; }`;
         fctx.fill();
       });
       if (gpu) {
-        gpu.size(view.width, view.height, burst < 1 ? FLIGHT_SCALE : GL_GAS_SCALE);
+        gpu.size(dw, dh, burst < 1 ? FLIGHT_SCALE : GL_GAS_SCALE);
         gpu.field(field);
         return;
       }
@@ -2019,8 +2024,10 @@ void main() { o = uColor; }`;
           // While they fly the clouds are a blur of motion, so the gas is drawn at a lower resolution.
           burst = 0;
           if (gpu) gpu.scale(FLIGHT_SCALE);
-          nebula.width = Math.max(1, Math.round(view.width * FLIGHT_SCALE));
-          nebula.height = Math.max(1, Math.round(view.height * FLIGHT_SCALE));
+          else {
+            nebula.width = Math.max(1, Math.round(view.width * FLIGHT_SCALE));
+            nebula.height = Math.max(1, Math.round(view.height * FLIGHT_SCALE));
+          }
         }
       }
       const b = clamp((since - collapseMs) / burstMs);
@@ -2177,9 +2184,9 @@ void main() { o = uColor; }`;
       if (gpu) {
         gpu.render(width, height, core, glowGL, flying ? 0 : SHARPEN, galaxyAlpha);
         if (!flying && b >= 1 && !viewHidden) {
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          ctx.clearRect(0, 0, view.width, view.height);
+          // The opening is over: the top canvas is hidden and its pixels let go (a new size clears it).
           view.style.visibility = 'hidden';
+          view.width = 1; view.height = 1;
           viewHidden = true;
         }
       }
@@ -2233,6 +2240,7 @@ void main() { o = uColor; }`;
       sizes.disconnect();
       sight.disconnect();
       if (gpu) gpu.destroy();
+      if (worker) worker.terminate();
     };
     resize();
     requestAnimationFrame(loop);
