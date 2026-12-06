@@ -1,5 +1,6 @@
 // Replaces every background that uses the Constellation marker image with the live background
-// from bgfiles/, sized to fill it. Each mounted layer gets a `constellationbg:mount` event.
+// from bgfiles/, sized to fill it. The renderer is fetched only when the page uses the marker; once
+// it has loaded, each mounted layer gets a `constellationbg:mount` event.
 (() => {
   const config = window.ConstellationBG;
   if (!config || !config.marker) return;
@@ -54,8 +55,14 @@
     });
   });
 
-  found.forEach(([host, pseudo]) => {
-    const el = pseudo ? mountOnPseudo(host, pseudo) : mountOnElement(host);
-    el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true }));
-  });
+  if (!found.length) return;
+  // The layers go in at once (black until drawn); the renderer starts them when it has loaded.
+  const layers = found.map(([host, pseudo]) => (pseudo ? mountOnPseudo(host, pseudo) : mountOnElement(host)));
+  const mount = () => layers.forEach((el) => el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true })));
+  if (window.ConstellationBGRenderer) { mount(); return; }
+  const script = document.createElement('script');
+  script.src = config.renderer;
+  script.async = true;
+  script.addEventListener('load', mount);
+  document.head.append(script);
 })();

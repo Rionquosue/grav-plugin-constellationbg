@@ -45,7 +45,7 @@ The sky behind the nebula is always black.
 
 * `constellation.html`: the HTML put into each background (the gas canvas, the distant-stars canvas and the stars canvas).
 * `constellation.css`: its styles.
-* `constellation.js`: its script. Each background layer (`.constellationbg`) gets a `constellationbg:mount` event when it is added; the script starts that layer from the event.
+* `constellation.js`: its script, fetched only on pages that use the marker. Each background layer (`.constellationbg`) gets a `constellationbg:mount` event once the script has loaded; the script starts that layer from the event.
 * `constellation.svg`: the marker image.
 
 ## Installation

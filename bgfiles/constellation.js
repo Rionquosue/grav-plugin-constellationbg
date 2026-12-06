@@ -1340,4 +1340,6 @@
   };
 
   document.addEventListener('constellationbg:mount', (event) => start(event.target));
+  // Tells the loader the renderer is already listening, should it be on the page some other way.
+  window.ConstellationBGRenderer = true;
 })();

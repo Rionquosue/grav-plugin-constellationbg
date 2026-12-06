@@ -6,6 +6,7 @@ namespace Grav\Plugin;
 
 use Grav\Common\Filesystem\Folder;
 use Grav\Common\Plugin;
+use Grav\Common\Utils;
 
 /**
  * Constellation Background.
@@ -89,12 +90,16 @@ class ConstellationbgPlugin extends Plugin
         ];
     }
 
-    /** Adds the background's CSS and JS, and hands its HTML and the marker path to the loader. */
+    /**
+     * Adds the background's CSS and the loader, and hands the loader the marker path, the background's
+     * HTML and the renderer's URL. The loader fetches the renderer only on a page that uses the marker.
+     */
     public function onTwigSiteVariables(): void
     {
         $html = (string) file_get_contents(__DIR__ . '/bgfiles/constellation.html');
+        $renderer = Utils::url('plugin://constellationbg/bgfiles/constellation.js');
         $config = json_encode(
-            ['marker' => '/' . self::MARKER, 'html' => $html, 'settings' => $this->settings()],
+            ['marker' => '/' . self::MARKER, 'html' => $html, 'renderer' => $renderer, 'settings' => $this->settings()],
             JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP
         );
 
@@ -102,7 +107,6 @@ class ConstellationbgPlugin extends Plugin
         $assets->addCss('plugin://constellationbg/css/constellationbg.css');
         $assets->addCss('plugin://constellationbg/bgfiles/constellation.css');
         $assets->addInlineJs("window.ConstellationBG = {$config};");
-        $assets->addJs('plugin://constellationbg/bgfiles/constellation.js', ['loading' => 'defer']);
         $assets->addJs('plugin://constellationbg/js/constellationbg.js', ['loading' => 'defer']);
     }
 }
