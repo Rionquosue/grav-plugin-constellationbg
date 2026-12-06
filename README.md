@@ -15,11 +15,12 @@ The marker is copied again if it is deleted while the plugin is enabled. An exis
 A nebula of gas clouds and proto-stars, drawn in 3D with the browser's own canvas (no libraries, nothing loaded from elsewhere):
 
 * The nebula turns and breathes very slowly, like a galaxy: a full turn takes about half an hour, so the motion only shows over minutes.
-* Every shape is fractal noise, tuned so its outlines are as rough as those measured on real interstellar clouds (a contour dimension of about 1.36). The gas is wispy, folded by domain warping and threaded with bright filaments. Dark dust lanes cross it, thin enough at their edges to show what lies behind, and glowing in the Star Birth colour on their lit side.
-* A few birth clouds, in the Star Birth colour, built like the pillars and globules of star-forming regions: fingers or comet-shaped knots pointing at the bright core, which turn to keep facing it as the galaxy turns. The side facing the light has thin, sharp fronts brightening to a pale yellow, layer over layer; the far side fades away softly, and the body is translucent, so the gas glows through it.
+* Every shape is fractal noise, tuned so its outlines are as rough as those measured on real interstellar clouds (a contour dimension of about 1.36). A wispy haze, folded by domain warping and threaded with bright filaments, lies behind everything.
+* The clouds over it are built in 3D: lumps within lumps of gas, dark dust lanes, and a few birth clouds shaped like the pillars and globules of star-forming regions. Each is a volume of 3D fractal noise, lit by the bright core. The gas glows where it absorbs the core's light, so a thin, sharp skin lights up on every lump the light reaches, while lumps behind lie in shadow. Each cloud is translucent by its depth, so what lies behind glows through, and each turns to keep its lit side facing the core as the galaxy turns.
+* The birth clouds are in the Star Birth colour, their lit skins brightening to a pale gold.
 * Proto-stars are coloured by spectral class, from blue-white O and B stars to orange K and M stars. The brightest have a soft four-point lens flare that turns with the galaxy and swells and fades as it turns. A still field of faint distant stars, warm and cool, lies behind them.
 * Moving the pointer, or a finger, across the background highlights the nearest constellation: faint lines join its stars and they glow. The highlight fades a couple of seconds after the pointer stops.
-* It runs at up to 30 frames a second. The gas is drawn at quarter resolution, a sixth at a time, and nothing is drawn while the background is off screen or the tab is hidden.
+* It runs at up to 30 frames a second. The gas is drawn at quarter resolution, a sixth at a time, nearest last; the birth clouds are drawn at full resolution, as often as the gas. Nothing is drawn while the background is off screen or the tab is hidden. The clouds are built once, when the page loads, in short steps so the page stays responsive.
 
 ## Settings
 

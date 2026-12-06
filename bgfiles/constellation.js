@@ -3,7 +3,8 @@
 // or a finger across it highlights the nearest constellation. Capped at 30 frames a second. The gas
 // changes over minutes, so it is drawn at quarter resolution on its own canvas, which the browser
 // scales up, and each redraw is spread over six frames so no single frame carries it. A still field
-// of faint distant stars has its own canvas, drawn only when the size changes.
+// of faint distant stars has its own canvas, drawn only when the size changes, and the birth clouds
+// have another, redrawn with the gas.
 (() => {
   const FRAME_MS = 1000 / 30;
   const NEBULA_EVERY = 6;
@@ -15,6 +16,8 @@
   const BREATHE_SECONDS = 240;
   const HIGHLIGHT_PX = 120;
   const POINTER_IDLE_MS = 2500;
+  // Brings the 3D noise to the same spread as the flat noise (measured).
+  const NOISE3_SCALE = 0.72;
 
   // Proto-star colours by spectral class, with how common each is here and its size.
   const SPECTRAL = [
@@ -148,66 +151,99 @@
     return c;
   };
 
-  // A dark dust column, stretched along a random direction, with its edges facing a random light
-  // lit in the rim colour, as on the sculpted clouds where young stars light the dust.
-  const dustSprite = (fbm, rand, dark, rim, size = 160) => {
-    const c = canvas(size, size);
-    const g = c.getContext('2d');
-    const image = g.createImageData(size, size);
-    const ox = rand() * 200; const oy = rand() * 200;
-    const turn = rand() * Math.PI; const cos = Math.cos(turn); const sin = Math.sin(turn);
-    const light = rand() * Math.PI * 2; const lx = Math.cos(light); const ly = Math.sin(light);
-    const f = 2.8 / size;
-    const mask = new Float32Array(size * size);
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const dx = (x + 0.5) / size * 2 - 1; const dy = (y + 0.5) / size * 2 - 1;
-        const u = dx * cos - dy * sin; const v = (dx * sin + dy * cos) * 0.55;
-        const n = fbm(ox + x * f, oy + y * f, 4);
-        const fall = clamp(1 - Math.sqrt(u * u + v * v) * 1.3 + (n - 0.47) * 0.8);
-        const edgeFade = clamp((1 - Math.sqrt(dx * dx + dy * dy)) * 4);
-        mask[y * size + x] = clamp((n - 0.37) * 3.4) * clamp(fall * 1.8) * edgeFade;
-      }
+  // The same fractal noise in three dimensions, for the clouds that are built as volumes: Perlin's
+  // improved gradient noise, with the octaves fading as in the flat noise above.
+  const noiseField3 = (rand) => {
+    const order = Array.from({ length: 256 }, (_, i) => i);
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
     }
-    const at = (x, y) => mask[Math.min(size - 1, Math.max(0, y)) * size + Math.min(size - 1, Math.max(0, x))];
-    const step = Math.max(2, Math.round(size / 50));
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const m = mask[y * size + x];
-        const toward = at(Math.round(x + lx * step), Math.round(y + ly * step));
-        // Only the outer boundary is lit: where the dust gives way to open sky on its light side.
-        const edge = clamp((m - toward) * 4) * clamp(m * 3) * clamp(1 - toward * 2.5);
-        const [r, gr, b] = mix(dark, rim, edge);
-        const i = (y * size + x) * 4;
-        image.data[i] = r; image.data[i + 1] = gr; image.data[i + 2] = b;
-        // Light through dust falls off exponentially with its depth (Beer-Lambert), so thin dust shows
-        // what is behind it and only the thick cores go dark.
-        image.data[i + 3] = Math.max(1 - Math.exp(-2.6 * m), edge) * 255;
+    const perm = Uint8Array.from({ length: 512 }, (_, i) => order[i & 255]);
+    const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const grad = (h, x, y, z) => {
+      const u = h < 8 ? x : y;
+      const v = h < 4 ? y : (h === 12 || h === 14 ? x : z);
+      return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
+    };
+    const perlin = (x, y, z) => {
+      const xi = Math.floor(x); const yi = Math.floor(y); const zi = Math.floor(z);
+      const X = xi & 255; const Y = yi & 255; const Z = zi & 255;
+      x -= xi; y -= yi; z -= zi;
+      const u = fade(x); const v = fade(y); const w = fade(z);
+      const A = perm[X] + Y; const AA = perm[A] + Z; const AB = perm[A + 1] + Z;
+      const B = perm[X + 1] + Y; const BA = perm[B] + Z; const BB = perm[B + 1] + Z;
+      return lerp(
+        lerp(lerp(grad(perm[AA] & 15, x, y, z), grad(perm[BA] & 15, x - 1, y, z), u),
+          lerp(grad(perm[AB] & 15, x, y - 1, z), grad(perm[BB] & 15, x - 1, y - 1, z), u), v),
+        lerp(lerp(grad(perm[AA + 1] & 15, x, y, z - 1), grad(perm[BA + 1] & 15, x - 1, y, z - 1), u),
+          lerp(grad(perm[AB + 1] & 15, x, y - 1, z - 1), grad(perm[BB + 1] & 15, x - 1, y - 1, z - 1), u), v),
+        w,
+      );
+    };
+    return (x, y, z, octaves = 6) => {
+      let sum = 0; let amp = 0.5;
+      for (let i = 0; i < octaves; i++) {
+        sum += amp * perlin(x, y, z);
+        x = x * 2.1 + 17.3; y = y * 2.1 + 9.1; z = z * 2.1 + 5.7; amp *= 0.62;
       }
-    }
-    g.putImageData(image, 0, 0);
-    return c;
+      return 0.47 + sum * NOISE3_SCALE;
+    };
   };
 
-  // A birth cloud, shaped the way the pillars and globules of star-forming regions are: cold dense gas
-  // carved by the light of a hot young star (Tremblin et al. 2013). The star lies off the +x side.
-  // - Pillars are fingers, wide at the far end and narrowing to a tip that points at the star; globules
-  //   are the cometary kind, a round head towards the star and a tail streaming away from it.
-  // - Their outlines are warped fractal noise, with the sample point itself pushed about, which gives
-  //   better bumps than adding noise to the density (Levine & Luong, Rendering a Nebula).
-  // - The side facing the star is a sharp, thin, bright ionization front (Mizuta et al. 2006); the far
-  //   side has less of an edge and fades away softly.
-  // - The fronts are traced at several depths, each with its own noisy outline, so the cloud reads as
-  //   lumps stacked over one another, each lit on its star side.
-  // - The body absorbs light as real gas does, exponentially with its depth (Beer-Lambert), so thin
-  //   parts let the sky glow through; the fronts and a faint inner glow are added light.
-  // Returns two sprites: the absorbing body, drawn over what is behind, and the glow, added on top.
-  const birthCloud = (fbm, rand, hex, size = 192) => {
-    const base = rgb(hex);
-    const pale = mix(base, [255, 244, 200], 0.85);
-    const dim = base.map((v) => v * 0.2);
-    const ox = rand() * 200; const oy = rand() * 200;
+  // Shapes for the volume clouds, in a box from -1 to 1 on each side, the light coming from +x. Each
+  // gives how far a point lies inside the shape: positive inside, negative outside.
 
+  // Clumps within clumps (Combes 1998): a few round lumps of different sizes run together; the noise
+  // then breaks each into smaller lumps of its own.
+  const clumpShape = (rand) => {
+    const lumps = Array.from({ length: 3 + Math.floor(rand() * 4) }, () => {
+      const r = 0.16 + rand() * 0.2;
+      const a = rand() * Math.PI * 2; const d = rand() * (0.6 - r);
+      return [Math.cos(a) * d, Math.sin(a) * d, (rand() - 0.5) * 0.3, r];
+    });
+    return (u, v, w) => {
+      let best = -9;
+      for (let k = 0; k < lumps.length; k++) {
+        const [x, y, z, r] = lumps[k];
+        const s = r - Math.sqrt((u - x) ** 2 + (v - y) ** 2 + (w - z) ** 2);
+        if (s > best) best = s;
+      }
+      return best;
+    };
+  };
+
+  // Tapered tubes: each runs from (x0, y0) with radius r0 to (x1, y1) with radius r1, in the middle plane.
+  const tubes = (list) => (u, v, w) => {
+    let best = -9;
+    for (let k = 0; k < list.length; k++) {
+      const q = list[k];
+      const ax = q.x1 - q.x0; const ay = q.y1 - q.y0;
+      const t = clamp(((u - q.x0) * ax + (v - q.y0) * ay) / (ax * ax + ay * ay));
+      const dx = u - q.x0 - ax * t; const dy = v - q.y0 - ay * t;
+      const s = q.r0 + (q.r1 - q.r0) * t - Math.sqrt(dx * dx + dy * dy + w * w);
+      if (s > best) best = s;
+    }
+    return best;
+  };
+
+  // A dust lane: a long, bent band across the box, at any angle to the light.
+  const laneShape = (rand) => {
+    const a = rand() * Math.PI; const c = Math.cos(a) * 0.72; const s = Math.sin(a) * 0.72;
+    const bend = (rand() - 0.5) * 0.4;
+    const mx = -s * bend; const my = c * bend;
+    const r = 0.13 + rand() * 0.08;
+    return tubes([
+      { x0: -c, y0: -s, x1: mx, y1: my, r0: r * 0.7, r1: r },
+      { x0: mx, y0: my, x1: c, y1: s, r0: r, r1: r * (0.6 + rand() * 0.5) },
+    ]);
+  };
+
+  // Pillars and globules, as at the edges of star-forming regions (Tremblin et al. 2013). Pillars are
+  // fingers, wide at the far end and narrowing to a tip that points at the star; globules are the
+  // cometary kind, a round head towards the star and a tail streaming away from it.
+  const pillarShape = (rand) => {
     const fingers = [];
     if (rand() < 0.4) {
       fingers.push({ x0: -0.85, y0: (rand() - 0.5) * 0.3, x1: 0.25, y1: (rand() - 0.5) * 0.1, r0: 0.05, r1: 0.24 + rand() * 0.06 });
@@ -218,88 +254,79 @@
         fingers.push({ x0: -1.25, y0: y * 1.3, x1: -0.05 + rand() * 0.45, y1: y * 0.8, r0: 0.27 + rand() * 0.1, r1: 0.1 + rand() * 0.06 });
       }
     }
-    // Signed distance into the nearest finger, as a tapered capsule: positive inside.
-    const depth = (u, v) => {
-      let best = -9;
-      fingers.forEach((q) => {
-        const ax = q.x1 - q.x0; const ay = q.y1 - q.y0;
-        const t = clamp(((u - q.x0) * ax + (v - q.y0) * ay) / (ax * ax + ay * ay));
-        const d = q.r0 + (q.r1 - q.r0) * t - Math.hypot(u - q.x0 - ax * t, v - q.y0 - ay * t);
-        if (d > best) best = d;
-      });
-      return best;
-    };
+    return tubes(fingers);
+  };
 
-    // The surfaces: the outer one, then two more inside it, each with its own noisy outline.
-    const TIERS = [[0, 0, 1], [0.08, 0.12, 0.9], [0.18, 0.12, 0.8]];
-    const n2 = size * size;
-    const surf = TIERS.map(() => new Float32Array(n2));
-    const px = 2 / size;
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const u = (x + 0.5) * px - 1; const v = (y + 0.5) * px - 1;
-        const wu = u + (fbm(ox + u * 1.6, oy + v * 1.6, 3) - 0.47) * 0.6;
-        const wv = v + (fbm(ox + 7.1 + u * 1.6, oy + 3.4 + v * 1.6, 3) - 0.47) * 0.6;
-        const d = depth(wu, wv) + (fbm(ox + 40 + wu * 2.2, oy + wv * 2.2, 4) - 0.47) * 0.4;
-        const i = y * size + x;
-        TIERS.forEach(([level, bump], k) => {
-          surf[k][i] = k === 0 ? d : d - level + (fbm(ox + 60 + k * 23 + wu * 2.2, oy + wv * 2.2, 3) - 0.47) * bump;
-        });
+  // A cloud built as a volume and lit by the bright core, which lies off the +x side.
+  // - Density: the shape, with each sample point pushed about by 3D fractal noise and its depth
+  //   roughened by more, which gives better bumps than adding noise to the density alone (Levine &
+  //   Luong, Rendering a Nebula).
+  // - Light: the core's light is absorbed as it crosses the gas, exponentially with the depth crossed
+  //   (Beer-Lambert). The gas glows where it absorbs that light, as the gas at an ionization front
+  //   does, so the glow gathers in a thin, sharp skin on the side facing the core (Mizuta et al.
+  //   2006), on every lump the light reaches, while lumps behind lie in shadow.
+  // - View: each pixel looks through the volume, the glow of each step dimmed by the gas in front of
+  //   it (Scratchapixel, volume rendering). What lies behind shows through as much as the gas lets it.
+  // Returns two sprites: the absorbing body, drawn over what is behind, and the glow, added on top.
+  const volumeCloud = (n3, rand, look) => {
+    const N = look.size; const D = look.depth;
+    const px = 2 / N; const dz = 2 / D; const plane = N * N;
+    const { shape, warp, bump } = look;
+    const ox = rand() * 100; const oy = rand() * 100; const oz = rand() * 100;
+    const reach = (warp + bump) * 0.35 + 0.05;
+    const rho = new Float32Array(plane * D);
+    for (let z = 0; z < D; z++) {
+      const w = (z + 0.5) * dz - 1;
+      for (let y = 0; y < N; y++) {
+        const v = (y + 0.5) * px - 1;
+        for (let x = 0; x < N; x++) {
+          const u = (x + 0.5) * px - 1;
+          if (shape(u, v, w) < -reach) continue;
+          const wu = u + (n3(ox + u * 1.4, oy + v * 1.4, oz + w * 1.4, 2) - 0.47) * warp;
+          const wv = v + (n3(ox + 7.1 + u * 1.4, oy + 3.4 + v * 1.4, oz + 1.9 + w * 1.4, 2) - 0.47) * warp;
+          const ww = w + (n3(ox + 2.3 + u * 1.4, oy + 9.6 + v * 1.4, oz + 5.2 + w * 1.4, 2) - 0.47) * warp;
+          const s = shape(wu, wv, ww) + (n3(ox + 40 + wu * 3, oy + wv * 3, oz + ww * 3, 5) - 0.47) * bump;
+          if (s <= 0) continue;
+          const edge = clamp((1 - Math.max(Math.abs(u), Math.abs(v))) * 7) * clamp((u + 1.05) * 2.2);
+          rho[z * plane + y * N + x] = clamp(s / look.soft) ** 0.8 * edge;
+        }
       }
     }
-    // How squarely a surface faces the star: its outward normal against the direction to the star.
-    const facing = (field, x, y) => {
-      const at = (xx, yy) => field[Math.min(size - 1, Math.max(0, yy)) * size + Math.min(size - 1, Math.max(0, xx))];
-      const gx = at(x + 1, y) - at(x - 1, y); const gy = at(x, y + 1) - at(x, y - 1);
-      const g = Math.hypot(gx, gy) || 1;
-      const u = (x + 0.5) * px - 1; const v = (y + 0.5) * px - 1;
-      const lx = 2.4 - u; const ly = -v; const l = Math.hypot(lx, ly);
-      return clamp((-gx * lx - gy * ly) / (g * l));
-    };
-
-    // Density: steep on the star side, a long soft fall on the far side.
-    const rho = new Float32Array(n2);
-    const fade = new Float32Array(n2);
-    for (let y = 0; y < size; y++) {
-      for (let x = 0; x < size; x++) {
-        const i = y * size + x;
-        const u = (x + 0.5) * px - 1; const v = (y + 0.5) * px - 1;
-        fade[i] = clamp((1 - Math.max(Math.abs(u), Math.abs(v))) * 7) * clamp((u + 1.05) * 2.2);
-        const sd = surf[0][i];
-        rho[i] = (sd >= 0 ? 0.3 + 0.7 * clamp(sd / 0.25) : 0.3 * Math.exp(sd / (0.14 + (0.012 - 0.14) * facing(surf[0], x, y)))) * fade[i];
+    // The core's light at each point, after the gas between it and the core has taken its share.
+    const light = new Float32Array(plane * D);
+    for (let z = 0; z < D; z++) {
+      for (let y = 0; y < N; y++) {
+        let depth = 0;
+        for (let x = N - 1; x >= 0; x--) {
+          const i = z * plane + y * N + x;
+          if (!rho[i]) continue;
+          light[i] = Math.exp(-depth);
+          depth += rho[i] * px * look.sigmaLight;
+        }
       }
     }
-
-    const absorb = canvas(size, size); const emit = canvas(size, size);
+    const absorb = canvas(N, N); const emit = canvas(N, N);
     const ga = absorb.getContext('2d'); const ge = emit.getContext('2d');
-    const ia = ga.createImageData(size, size); const ie = ge.createImageData(size, size);
-    for (let y = 0; y < size; y++) {
-      // The star's light reaching each point, after the gas between it and the star has taken its
-      // share (Beer-Lambert again): only the first surfaces it meets are lit, deeper ones lie in shadow.
-      let depthToStar = 0;
-      for (let x = size - 1; x >= 0; x--) {
-        const i = y * size + x;
-        const u = (x + 0.5) * px - 1;
-        const light = Math.exp(-depthToStar);
-        depthToStar += rho[i] * px * 12;
-        // Fronts: bright where each surface faces the star, very sharp outside, fading inwards.
-        let front = 0;
-        TIERS.forEach(([, , strength], k) => {
-          const sk = surf[k][i];
-          const band = sk >= 0 ? Math.exp(-sk / 0.055) : Math.exp(sk / 0.006);
-          if (band > 0.01) front += band * facing(surf[k], x, y) ** 2 * strength;
-        });
-        front *= fade[i] * light;
-        const r = rho[i];
-        const glow = (0.06 * r + 0.7 * r * (1 - r) * light) * fade[i];
-        const j = i * 4;
-        const [ar, ag, ab] = mix(dim, base.map((c) => c * 0.45), clamp(0.5 + 0.6 * u) * 0.35);
-        ia.data[j] = ar; ia.data[j + 1] = ag; ia.data[j + 2] = ab;
-        ia.data[j + 3] = (1 - Math.exp(-1.6 * r)) * 255;
-        const [er, eg, eb] = mix(base, pale, clamp(front) ** 0.7);
-        ie.data[j] = er; ie.data[j + 1] = eg; ie.data[j + 2] = eb;
-        ie.data[j + 3] = clamp(front * 1.8 + glow) * 255;
+    const ia = ga.createImageData(N, N); const ie = ge.createImageData(N, N);
+    const { rim, body, dark } = look;
+    for (let i = 0; i < plane; i++) {
+      let through = 1; let lit = 0; let own = 0;
+      for (let z = 0; z < D; z++) {
+        const k = z * plane + i;
+        const r = rho[k];
+        if (!r) continue;
+        lit += through * r * light[k] * look.sigmaLight * dz;
+        own += through * r * dz;
+        through *= Math.exp(-look.sigmaView * r * dz);
       }
+      const fl = 1 - Math.exp(-lit * look.rimGain);
+      const fo = 1 - Math.exp(-own * look.bodyGain);
+      const cr = rim[0] * fl + body[0] * fo; const cg = rim[1] * fl + body[1] * fo; const cb = rim[2] * fl + body[2] * fo;
+      const a = Math.min(1, Math.max(cr, cg, cb) / 255);
+      const j = i * 4;
+      if (a > 0) { ie.data[j] = cr / a; ie.data[j + 1] = cg / a; ie.data[j + 2] = cb / a; ie.data[j + 3] = a * 255; }
+      ia.data[j] = dark[0]; ia.data[j + 1] = dark[1]; ia.data[j + 2] = dark[2];
+      ia.data[j + 3] = (1 - through) * 255;
     }
     ga.putImageData(ia, 0, 0); ge.putImageData(ie, 0, 0);
     return { absorb, emit };
@@ -335,56 +362,83 @@
     return c;
   };
 
+  // Lets the page get on with other work between the slower steps of building the scene.
+  const breathe = () => new Promise((resolve) => { setTimeout(resolve, 0); });
+
   // The galaxy, in world units: a disc of radius about 1 in the x-z plane, with two spiral arms.
-  const buildScene = () => {
+  const buildScene = async () => {
     const rand = random(settings.seed);
     // The noise draws on its own stream of the seed, so changing it doesn't move the rest of the sky.
     const fbm = noiseField(random(settings.seed ^ 0x85ebca6b));
+    const n3 = noiseField3(random(settings.seed ^ 0x27d4eb2f));
+    // So do the shapes of the volume clouds.
+    const shapeRand = random(settings.seed ^ 0x9e3779b9);
     const gauss = () => (rand() + rand() + rand() - 1.5) / 1.5;
     const armAngle = (r) => Math.floor(rand() * 2) * Math.PI + r * 2.6 + gauss() * 0.35;
     const c = settings.colors;
 
     const sprites = {};
-    ['diffusing', 'old', 'young', 'forming'].forEach((role) => {
-      sprites[role] = [cloudSprite(fbm, rand, c[role]), cloudSprite(fbm, rand, c[role])];
-    });
-    sprites.backlight = [cloudSprite(fbm, rand, c.star_birth), cloudSprite(fbm, rand, c.star_birth)];
+    // A wispy haze behind everything.
+    sprites.diffusing = [cloudSprite(fbm, rand, c.diffusing), cloudSprite(fbm, rand, c.diffusing)];
+    // The clouds are volumes lit by the core. Their glowing skins take on its warm light.
+    const starlight = mix(rgb(c.star_birth), [255, 240, 220], 0.4);
     const dark = mix(rgb(c.glow), rgb(c.star_birth), 0.06).map((v) => Math.round(v * 0.6));
-    sprites.dust = [0, 1, 2].map(() => dustSprite(fbm, rand, dark, rgb(c.star_birth)));
+    const gas = (hex, warmth) => ({
+      size: 96, depth: 12, warp: 0.6, bump: 0.5, soft: 0.1, sigmaLight: 20, sigmaView: 4,
+      rimGain: 0.6, bodyGain: 0.35, rim: mix(rgb(hex), starlight, warmth), body: rgb(hex), dark,
+    });
+    for (const [role, warmth] of [['old', 0.45], ['young', 0.4], ['forming', 0.55]]) {
+      sprites[role] = [];
+      for (let i = 0; i < 2; i++) {
+        sprites[role].push(volumeCloud(n3, shapeRand, { ...gas(c[role], warmth), shape: clumpShape(shapeRand) }));
+        await breathe();
+      }
+    }
+    // Dust lanes: dark, thick with dust, lit in the Star Birth colour where the core's light reaches them.
+    sprites.dust = [];
+    for (let i = 0; i < 3; i++) {
+      sprites.dust.push(volumeCloud(n3, shapeRand, {
+        size: 96, depth: 12, warp: 0.5, bump: 0.45, soft: 0.08, sigmaLight: 30, sigmaView: 10,
+        rimGain: 0.5, bodyGain: 0.3, rim: mix(rgb(c.star_birth), [255, 236, 200], 0.25), body: dark, dark,
+        shape: laneShape(shapeRand),
+      }));
+      await breathe();
+    }
+    // Birth clouds: pillars and globules of gas in the Star Birth colour, their skins a pale gold.
+    const birthColor = rgb(c.star_birth);
+    sprites.nova = [];
+    for (let i = 0; i < 3; i++) {
+      sprites.nova.push(volumeCloud(n3, shapeRand, {
+        size: 176, depth: 14, warp: 0.5, bump: 0.4, soft: 0.1, sigmaLight: 22, sigmaView: 5,
+        rimGain: 1.2, bodyGain: 0.4, rim: mix(birthColor, [255, 244, 200], 0.7),
+        body: birthColor.map((v) => v * 0.35), dark: birthColor.map((v) => Math.round(v * 0.2)),
+        shape: pillarShape(shapeRand),
+      }));
+      await breathe();
+    }
     sprites.birth = glowSprite(c.star_birth, 48, 0.12);
-    // The birth clouds draw on their own stream of the seed, so their shapes don't move the rest of the sky.
-    const novaRand = random(settings.seed ^ 0x9e3779b9);
-    sprites.nova = [0, 1, 2].map(() => birthCloud(fbm, novaRand, c.star_birth));
     sprites.stars = SPECTRAL.map(([hex]) => glowSprite(hex));
     sprites.spikes = SPECTRAL.map(([hex]) => [spikeSprite(hex), spikeSprite(hex, 128, true)]);
 
     const clouds = [];
-    // Gas glows (added light); dust hides what is behind it.
-    const addClouds = (role, count, rMin, rMax, sMin, sMax, alpha, onArm) => {
+    // The haze adds light; each volume cloud dims what is behind it by its depth, then adds its glow.
+    const addClouds = (role, count, rMin, rMax, sMin, sMax, alpha, onArm, shade = 0) => {
       const list = sprites[role];
       for (let i = 0; i < count; i++) {
         const r = rMin + rand() * (rMax - rMin);
         clouds.push({
           r, a: onArm ? armAngle(r) : rand() * Math.PI * 2, y: gauss() * 0.08,
-          size: sMin + rand() * (sMax - sMin), alpha: alpha * (0.7 + rand() * 0.3),
-          sprite: list[Math.floor(rand() * list.length)],
-          mode: role === 'dust' ? 'source-over' : 'lighter',
+          size: sMin + rand() * (sMax - sMin), alpha: alpha * (0.7 + rand() * 0.3), shade,
+          sprite: list[Math.floor(rand() * list.length)], haze: role === 'diffusing',
+          flip: shapeRand() < 0.5 ? -1 : 1,
         });
       }
     };
     addClouds('diffusing', 12, 0.3, 1.2, 0.9, 1.4, 0.18, false);
-    addClouds('old', 16, 0.45, 1.0, 0.45, 0.75, 0.2, true);
-    addClouds('young', 18, 0.12, 0.7, 0.35, 0.6, 0.22, true);
-    // Dark dust lanes, each with a warm glow in the Star Birth colour behind it that shows round its edges.
-    const before = clouds.length;
-    addClouds('dust', 9, 0.2, 0.9, 0.3, 0.6, 0.95, true);
-    const dust = clouds.splice(before);
-    dust.forEach((d) => clouds.push({
-      ...d, size: d.size * 1.12, alpha: 0.2,
-      sprite: sprites.backlight[Math.floor(rand() * 2)], mode: 'lighter',
-    }));
-    clouds.push(...dust);
-    addClouds('forming', 12, 0.15, 0.75, 0.15, 0.3, 0.5, true);
+    addClouds('old', 16, 0.45, 1.0, 0.45, 0.75, 0.4, true, 0.5);
+    addClouds('young', 18, 0.12, 0.7, 0.35, 0.6, 0.45, true, 0.5);
+    addClouds('dust', 9, 0.2, 0.9, 0.3, 0.6, 0.9, true, 0.95);
+    addClouds('forming', 12, 0.15, 0.75, 0.15, 0.3, 0.6, true, 0.4);
 
     const births = Array.from({ length: 6 }, () => {
       const r = 0.2 + rand() * 0.5;
@@ -394,11 +448,11 @@
       };
     });
 
-    // A few birth clouds: sparse, on the arms, sharp-edged and bright.
-    const novas = Array.from({ length: 4 }, () => {
-      const r = 0.2 + rand() * 0.6;
+    // A few birth clouds: sparse, spaced round the galaxy so some are always in view.
+    const novas = Array.from({ length: 4 }, (_, i) => {
+      const r = 0.25 + rand() * 0.35;
       return {
-        r, a: armAngle(r), y: gauss() * 0.05, size: 0.1 + rand() * 0.08,
+        r, a: (i / 4) * Math.PI * 2 + rand() * 0.9, y: gauss() * 0.05, size: 0.1 + rand() * 0.08,
         alpha: 0.8 + rand() * 0.2, sprite: sprites.nova[Math.floor(rand() * 3)], flip: rand() < 0.5 ? -1 : 1,
       };
     });
@@ -463,18 +517,22 @@
   };
 
   let scene = null;
+  let building = null;
 
-  const start = (layer) => {
+  const start = async (layer) => {
     const view = layer.querySelector('canvas.constellation');
     const gas = layer.querySelector('canvas.constellation-gas');
     const field = layer.querySelector('canvas.constellation-field');
-    if (!view || !gas || !field) return;
-    scene = scene || buildScene();
+    const near = layer.querySelector('canvas.constellation-near');
+    if (!view || !gas || !field || !near) return;
+    building = building || buildScene();
+    scene = await building;
     const ctx = view.getContext('2d');
     const gctx = gas.getContext('2d');
     const nebula = canvas(1, 1);
     const nctx = nebula.getContext('2d');
     const fctx = field.getContext('2d');
+    const cctx = near.getContext('2d');
     const glow = rgb(settings.colors.glow);
 
     let width = 0; let height = 0; let ratio = 1; let focal = 1;
@@ -491,7 +549,7 @@
       nebula.width = gas.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
       nebula.height = gas.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
       focal = Math.max(width, height) * 0.6 * CAMERA;
-      field.width = view.width; field.height = view.height;
+      field.width = near.width = view.width; field.height = near.height = view.height;
       fctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       scene.field.forEach((s) => {
         fctx.globalAlpha = s.alpha;
@@ -503,6 +561,7 @@
       // A new size clears the gas canvas, so the whole gas is redrawn at once.
       const t = (performance.now() - begun) / 1000;
       for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
+      drawNear(t);
       frame = 0;
     };
 
@@ -520,14 +579,23 @@
       return [width / 2 + x * scale, height / 2 - ty * scale, scale];
     };
 
-    // One sixth of a gas redraw: the first part clears and lays the glow, the last shows the result.
+    // One sixth of a gas redraw: the first part clears, lays the glow and sorts the clouds far to
+    // near, so each dims only what lies behind it; the last part shows the result.
     let gasTime = 0;
+    let order = [];
     const drawNebula = (t, part) => {
       const w = nebula.width; const h = nebula.height; const k = w / width;
-      if (part === 0) gasTime = t;
-      const count = scene.clouds.length;
-      const from = Math.floor((count * part) / NEBULA_EVERY);
-      const to = Math.floor((count * (part + 1)) / NEBULA_EVERY);
+      if (part === 0) {
+        gasTime = t;
+        order = [];
+        scene.clouds.forEach((c) => {
+          const p = project(c.r, c.a, c.y, t);
+          if (p) order.push({ c, p, key: c.haze ? 0 : p[2] });
+        });
+        order.sort((x, y) => x.key - y.key);
+      }
+      const from = Math.floor((order.length * part) / NEBULA_EVERY);
+      const to = Math.floor((order.length * (part + 1)) / NEBULA_EVERY);
       if (part > 0) {
         drawClouds(from, to, k);
         if (part === NEBULA_EVERY - 1) gctx.drawImage(nebula, 0, 0);
@@ -541,26 +609,54 @@
       grad.addColorStop(1, `rgba(${glow[0]},${glow[1]},${glow[2]},0)`);
       nctx.fillStyle = grad;
       nctx.fillRect(0, 0, w, h);
-      nctx.globalCompositeOperation = 'lighter';
       drawClouds(from, to, k);
+    };
+
+    // A volume cloud is turned so the side its light comes from faces the bright core.
+    const drawVolume = (g, sprite, x, y, s, flip, alpha, shade, scale) => {
+      const turn = Math.atan2(height / 2 - y / scale, width / 2 - x / scale);
+      const cos = Math.cos(turn); const sin = Math.sin(turn);
+      g.setTransform(cos, sin, -sin * flip, cos * flip, x, y);
+      g.globalCompositeOperation = 'source-over';
+      g.globalAlpha = shade;
+      g.drawImage(sprite.absorb, -s / 2, -s / 2, s, s);
+      g.globalCompositeOperation = 'lighter';
+      g.globalAlpha = alpha;
+      g.drawImage(sprite.emit, -s / 2, -s / 2, s, s);
     };
 
     const drawClouds = (from, to, k) => {
       for (let i = from; i < to; i++) {
-        const c = scene.clouds[i];
-        const p = project(c.r, c.a, c.y, gasTime);
-        if (!p) continue;
+        const { c, p } = order[i];
         const s = c.size * p[2] * 2 * k;
-        nctx.globalCompositeOperation = c.mode;
-        nctx.globalAlpha = c.alpha;
-        nctx.drawImage(c.sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
+        if (c.haze) {
+          nctx.globalCompositeOperation = 'lighter';
+          nctx.globalAlpha = c.alpha;
+          nctx.drawImage(c.sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
+        } else {
+          drawVolume(nctx, c.sprite, p[0] * k, p[1] * k, s, c.flip, c.alpha, c.shade, k);
+          nctx.setTransform(1, 0, 0, 1, 0, 0);
+        }
       }
       nctx.globalAlpha = 1;
       nctx.globalCompositeOperation = 'lighter';
     };
 
+    // Birth clouds, at full resolution so their fronts stay sharp, on their own canvas. They move by
+    // less than a pixel in the time the gas takes to redraw, so they are redrawn only as often.
+    const drawNear = (t) => {
+      cctx.setTransform(1, 0, 0, 1, 0, 0);
+      cctx.clearRect(0, 0, near.width, near.height);
+      scene.novas.forEach((n) => {
+        const p = project(n.r, n.a, n.y, t);
+        if (!p) return;
+        drawVolume(cctx, n.sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio);
+      });
+    };
+
     const draw = (now) => {
       const t = (now - begun) / 1000;
+      if (frame % NEBULA_EVERY === 3) drawNear(t);
       drawNebula(t, frame % NEBULA_EVERY);
       frame++;
 
@@ -568,24 +664,6 @@
       ctx.clearRect(0, 0, view.width, view.height);
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.globalCompositeOperation = 'lighter';
-
-      // Birth clouds, at full resolution so their fronts stay sharp. Each is turned so its star side
-      // faces the bright core as it goes round. The body dims what is behind it, by its depth, and the
-      // fronts and inner glow are added over it.
-      scene.novas.forEach((n) => {
-        const p = project(n.r, n.a, n.y, t);
-        if (!p) return;
-        const s = n.size * p[2] * 2;
-        const turn = Math.atan2(height / 2 - p[1], width / 2 - p[0]);
-        const cos = Math.cos(turn) * ratio; const sin = Math.sin(turn) * ratio;
-        ctx.setTransform(cos, sin, -sin * n.flip, cos * n.flip, p[0] * ratio, p[1] * ratio);
-        ctx.globalAlpha = n.alpha;
-        ctx.globalCompositeOperation = 'source-over';
-        ctx.drawImage(n.sprite.absorb, -s / 2, -s / 2, s, s);
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.drawImage(n.sprite.emit, -s / 2, -s / 2, s, s);
-      });
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
 
       // Star-birth regions: a steady glow; with Star Birth on, each also flares up now and then.
       scene.births.forEach((b) => {

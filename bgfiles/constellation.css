@@ -1,7 +1,8 @@
-/* The cosmic background: the gas canvas on a black sky, the still distant stars over it, and the
-   moving stars on top. */
+/* The cosmic background: the gas canvas on a black sky, the still distant stars over it, the birth
+   clouds, and the moving stars on top. */
 .constellationbg .constellation-gas,
 .constellationbg .constellation-field,
+.constellationbg .constellation-near,
 .constellationbg .constellation {
   position: absolute;
   inset: 0;
