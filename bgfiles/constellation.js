@@ -894,6 +894,8 @@
     const resize = () => {
       const box = view.getBoundingClientRect();
       width = box.width; height = box.height;
+      // A hidden layer (such as one in a closed product view) has no size: nothing is drawn until it has.
+      if (width < 1 || height < 1) return;
       ratio = Math.min(window.devicePixelRatio || 1, 1.5);
       if (width * height * ratio * ratio > MAX_PIXELS) ratio = Math.sqrt(MAX_PIXELS / (width * height));
       view.width = Math.max(1, Math.round(width * ratio));
@@ -918,6 +920,7 @@
     };
 
     const redrawAll = () => {
+      if (width < 1 || height < 1) return;
       const t = (performance.now() - begun) / 1000;
       for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
       gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
