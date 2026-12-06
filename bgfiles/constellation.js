@@ -781,11 +781,12 @@
   // Anything kept under another name is cleared out. Every step gives up quietly where storage isn't
   // allowed, and the whole of it after CACHE_WAIT_MS, so a stuck database never holds up the clouds.
   const CACHE_WAIT_MS = 1500;
-  const cloudCache = (name) => Promise.race([
-    openCloudCache(name),
+  const cloudCache = (scene, detail) => Promise.race([
+    openCloudCache(scene, detail),
     new Promise((resolve) => { setTimeout(() => resolve({ kept: new Map(), put: () => {} }), CACHE_WAIT_MS); }),
   ]);
-  const openCloudCache = async (name) => {
+  const openCloudCache = async (scene, detail) => {
+    const name = `${scene}|${detail}`;
     const ask = (request) => new Promise((resolve, reject) => {
       request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
     });
@@ -794,13 +795,16 @@
       open.onupgradeneeded = () => open.result.createObjectStore('clouds');
       const db = await ask(open);
       const store = (mode) => db.transaction('clouds', mode).objectStore('clouds');
-      const keys = await ask(store('readonly').getAllKeys());
-      const stale = keys.filter((k) => !String(k).startsWith(`${name}|`));
-      if (stale.length) { const st = store('readwrite'); stale.forEach((k) => st.delete(k)); }
-      const kept = new Map();
-      await Promise.all(keys.filter((k) => String(k).startsWith(`${name}|`)).map(async (k) => {
-        kept.set(String(k).slice(name.length + 1), await ask(store('readonly').get(k)));
-      }));
+      // This scene's clouds at this detail, read in one transaction. Other details of the same scene
+      // (the canvas and WebGL renderers' sets) are kept; anything else is cleared afterwards.
+      const range = IDBKeyRange.bound(`${name}|`, `${name}|\uffff`);
+      const read = store('readonly');
+      const [keys, values] = await Promise.all([ask(read.getAllKeys(range)), ask(read.getAll(range))]);
+      const kept = new Map(keys.map((k, i) => [String(k).slice(name.length + 1), values[i]]));
+      ask(store('readonly').getAllKeys()).then((all) => {
+        const stale = all.filter((k) => !String(k).startsWith(`${scene}|`));
+        if (stale.length) { const st = store('readwrite'); stale.forEach((k) => st.delete(k)); }
+      }).catch(() => {});
       return { kept, put: (job, px) => { try { store('readwrite').put(px, `${name}|${job}`); } catch (e) { /* full or closed */ } } };
     } catch (e) {
       return { kept: new Map(), put: () => {} };
@@ -839,7 +843,7 @@
     const roles = ['nova', 'dust', 'young', 'old', 'forming'];
     const counts = Object.fromEntries(roles.map((r) => [r, sprites[r].length]));
     const { seed, colors } = settings;
-    const cache = await cloudCache(`${cloudCodeHash}|${seed}|${JSON.stringify(colors)}|${detail}`);
+    const cache = await cloudCache(`${cloudCodeHash}|${seed}|${JSON.stringify(colors)}`, detail);
     const have = new Set();
     const place = (role, i, px) => {
       const sprite = spritesFor(px);
