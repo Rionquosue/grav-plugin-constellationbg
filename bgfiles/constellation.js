@@ -478,18 +478,29 @@
   // An unsharp mask on rows from..to of an RGBA image, in place: each pixel's brightness is pushed
   // away from the blur of its neighbours', and the difference added to each colour. The brightness is
   // read from a copy taken before any change, so the result doesn't feed back into itself.
+  // The 3x3 blur is [1, 2, 1] across, then down: each brightness row is blurred across once, and the
+  // last three are kept and blurred down. The sums are exact, so this matches the full 3x3 kernel.
   const unsharp = (px, w, h, amount, luma, from = 0, to = h) => {
-    const at = (x, y) => luma[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
+    const across = (y, out) => {
+      const row = Math.min(h - 1, Math.max(0, y)) * w;
+      if (w === 1) { out[0] = 4 * luma[row]; return out; }
+      out[0] = 3 * luma[row] + luma[row + 1];
+      for (let x = 1; x < w - 1; x++) out[x] = luma[row + x - 1] + 2 * luma[row + x] + luma[row + x + 1];
+      out[w - 1] = luma[row + w - 2] + 3 * luma[row + w - 1];
+      return out;
+    };
+    let up = across(from - 1, new Float64Array(w));
+    let mid = across(from, new Float64Array(w));
+    let down = new Float64Array(w);
     for (let y = from; y < to; y++) {
+      across(y + 1, down);
+      const row = y * w;
       for (let x = 0; x < w; x++) {
-        const v = at(x, y);
-        const blur = (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1)
-          + 2 * at(x - 1, y) + 4 * v + 2 * at(x + 1, y)
-          + at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)) / 16;
-        const lift = (v - blur) * amount;
-        const i = (y * w + x) * 4;
+        const lift = (luma[row + x] - (up[x] + 2 * mid[x] + down[x]) / 16) * amount;
+        const i = (row + x) * 4;
         px[i] += lift; px[i + 1] += lift; px[i + 2] += lift;
       }
+      const spare = up; up = mid; mid = down; down = spare;
     }
   };
 
@@ -716,11 +727,12 @@
     }
     let workerFailed = !worker;
     const sharpenGas = () => {
+      // A worker still busy with the last one would drop this, so don't read the gas back for it.
+      if (!workerFailed && busy) return;
       const w = big.width; const h = big.height;
       bctx.drawImage(nebula, 0, 0, w, h);
       const image = bctx.getImageData(0, 0, w, h);
       if (!workerFailed) {
-        if (busy) return;
         busy = true;
         worker.postMessage({ data: image.data.buffer, w, h, amount: SHARPEN }, [image.data.buffer]);
       } else {
