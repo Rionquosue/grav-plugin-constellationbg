@@ -8,4 +8,7 @@
     * Moving the pointer or a finger across it highlights the nearest constellation
     * While the clouds are built, a singularity holds at the core, then collapses and the clouds and stars burst out of it to their places through a noisy vignette that is dropped once they settle (a fade with reduced motion)
     * Stars and constellation lines are dimmed by the clouds in front of them; each gas redraw fades in over the last, and the camera drifts gently for parallax
+    * The clouds are built in a background worker and kept in the browser's IndexedDB (about 5 MB), so later visits skip the build
+    * The opening plays once per browser tab; later pages of the site show the galaxy straight away, turned to where the last page left it
+    * The renderer is only downloaded on pages that use the marker
     * **Seed**, **Star Birth** and a six-colour **Palette** setting
