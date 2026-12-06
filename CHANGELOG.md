@@ -6,6 +6,6 @@
     * Wherever the marker is a background (an element's own, or its `::before` or `::after`), replaces it with the live background in `bgfiles/`, sized to fill it
     * Cosmic background: a slowly turning 3D nebula of gas clouds, dark dust lanes and a few birth clouds shaped like the pillars and globules of star-forming regions, each built as a volume of 3D fractal noise as rough as real cloud outlines and lit by the core, over a wispy haze, and proto-stars coloured by spectral class (the brightest with a lens flare that turns with the galaxy) over a field of faint distant stars, drawn with the browser's canvas at up to 30 frames a second
     * Moving the pointer or a finger across it highlights the nearest constellation
-    * While the clouds are built, a singularity holds at the core, then collapses and the galaxy bursts out of it (a fade with reduced motion)
+    * While the clouds are built, a singularity holds at the core, then collapses and the clouds and stars burst out of it to their places through a noisy vignette that is dropped once they settle (a fade with reduced motion)
     * Stars and constellation lines are dimmed by the clouds in front of them; each gas redraw fades in over the last, and the camera drifts gently for parallax
     * **Seed**, **Star Birth** and a six-colour **Palette** setting

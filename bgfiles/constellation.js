@@ -13,6 +13,7 @@
   const NEBULA_SCALE = 0.5;
   const GAS_SCALE = 0.5;
   const NEAR_EVERY = 6;
+  const FLIGHT_SCALE = 0.25;
   const MAX_PIXELS = 2200000;
   const TILT = 1.05;
   const CAMERA = 2.2;
@@ -25,7 +26,7 @@
   // The camera drifts slowly, so nearer clouds and stars slide past farther ones.
   const DRIFT = 0.06;
   // The opening: a singularity holds until the clouds are built, then collapses and bursts out.
-  const HOLD_MIN_MS = 1200; const HOLD_MAX_MS = 10000; const COLLAPSE_MS = 600; const BURST_MS = 1800;
+  const HOLD_MIN_MS = 1200; const HOLD_MAX_MS = 10000; const COLLAPSE_MS = 600; const BURST_MS = 2200;
   // Brings the 3D noise to the same spread as the flat noise (measured).
   const NOISE3_SCALE = 0.72;
 
@@ -778,7 +779,15 @@
     };
 
     // World position after the turn and breathing, tilted towards the viewer and projected.
+    // During the burst (burst < 1) everything flies out from the core to its place, swirling a little,
+    // the inner parts settling first.
+    let burst = 1;
     const project = (r, a, y, t) => {
+      let grow = 1;
+      if (burst < 1) {
+        const f = 1 - (1 - clamp((burst - 0.3 * Math.min(1, r / 1.2)) / 0.7)) ** 3;
+        a -= (1 - f) * 1.4; r *= f; y *= f; grow = 0.3 + 0.7 * f;
+      }
       const breathe = 1 + 0.04 * Math.sin((2 * Math.PI * t) / BREATHE_SECONDS);
       const angle = a + (TURN / (0.3 + r)) * t;
       const x = r * breathe * Math.cos(angle);
@@ -790,7 +799,7 @@
       const scale = focal / depth;
       const camX = DRIFT * Math.sin((2 * Math.PI * t) / 97);
       const camY = DRIFT * 0.7 * Math.sin((2 * Math.PI * t) / 131 + 1);
-      return [width / 2 + (x - camX) * scale, height / 2 - (ty - camY) * scale, scale];
+      return [width / 2 + (x - camX) * scale, height / 2 - (ty - camY) * scale, scale * grow];
     };
 
     // One sixth of a gas redraw: the first part clears, lays the glow and sorts the clouds far to
@@ -798,7 +807,7 @@
     let gasTime = 0;
     let order = [];
     let gasCore = [0, 0];
-    const drawNebula = (t, part) => {
+    const drawNebula = (t, part, direct = false) => {
       const w = nebula.width; const h = nebula.height; const k = w / width;
       if (part === 0) {
         gasTime = t;
@@ -814,7 +823,7 @@
       const to = Math.floor((order.length * (part + 1)) / NEBULA_EVERY);
       if (part > 0) {
         drawClouds(from, to, k);
-        if (part === NEBULA_EVERY - 1) {
+        if (part === NEBULA_EVERY - 1 && !direct) {
           // Show the last redraw, now sharpened, and start sharpening this one.
           if (ready && ready.width === gas.width && ready.height === gas.height) {
             gctx.drawImage(fade, 0, 0);
@@ -844,6 +853,18 @@
       const fresh = clamp((performance.now() - sprite.born) / 1500);
       alpha *= fresh; shade *= fresh;
       const turn = Math.atan2(core[1] - y / scale, core[0] - x / scale);
+      // While the clouds fly, one drawn much smaller than its sprite is drawn from a half-size copy,
+      // which costs far less.
+      if (burst < 1 && s < sprite.absorb.width * 0.6) {
+        if (!sprite.half) {
+          const h = Math.ceil(sprite.absorb.width / 2);
+          const absorb = canvas(h, h); const emit = canvas(h, h);
+          absorb.getContext('2d').drawImage(sprite.absorb, 0, 0, h, h);
+          emit.getContext('2d').drawImage(sprite.emit, 0, 0, h, h);
+          sprite.half = { absorb, emit };
+        }
+        sprite = { absorb: sprite.half.absorb, emit: sprite.half.emit };
+      }
       const cos = Math.cos(turn); const sin = Math.sin(turn);
       g.setTransform(cos, sin, -sin * flip, cos * flip, x, y);
       g.globalCompositeOperation = 'source-over';
@@ -1010,48 +1031,47 @@
       ctx.beginPath(); ctx.arc(cx, cy, R * 1.06, 0, Math.PI * 2); ctx.stroke();
     };
 
-    // The flash and the shock front as the galaxy bursts out (b from 0 to 1).
-    const drawBurst = (b, cx, cy) => {
-      const e = ease(b);
-      const [r, g, bl] = birthRgb;
-      ctx.globalCompositeOperation = 'lighter';
+    // The vignette the burst is seen through: dark beyond a soft edge that boils with fractal noise and
+    // widens past the corners as the clouds fly out. Worked out at a low resolution and drawn
+    // enlarged, which blurs it. Dropped once the burst is over.
+    const vnoise = noiseField(random(settings.seed ^ 0x5bd1e995));
+    let vignette = null;
+    const drawVignette = (b, core) => {
+      if (!vignette) {
+        const w = 160; const h = Math.max(2, Math.round((160 * height) / width));
+        vignette = { c: canvas(w, h), w, h };
+        vignette.g = vignette.c.getContext('2d');
+        vignette.image = vignette.g.createImageData(w, h);
+      }
+      const { w, h, image } = vignette;
+      const corner = Math.hypot(Math.max(core[0], width - core[0]), Math.max(core[1], height - core[1]));
+      const reach = -0.3 + 2.1 * ease(b);
+      const cx = (core[0] / width) * w; const cy = (core[1] / height) * h; const unit = (corner / width) * w;
+      for (let j = 0; j < h; j++) {
+        for (let i = 0; i < w; i++) {
+          const d = Math.hypot(i - cx, j - cy) / unit;
+          const n = (vnoise(i * 0.05 + b * 0.8, j * 0.05 - b * 0.5, 4) - 0.47) / 0.12;
+          const e = clamp((d + n * 0.14 - reach + 0.45) / 0.5);
+          image.data[(j * w + i) * 4 + 3] = e * e * (3 - 2 * e) * 255;
+        }
+      }
+      vignette.g.putImageData(image, 0, 0);
+      ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = 1;
-      const F = Math.min(width, height) * (0.04 + 0.7 * e);
-      const flash = ctx.createRadialGradient(cx, cy, 0, cx, cy, F);
-      flash.addColorStop(0, `rgba(255,252,245,${(1 - b) ** 2})`);
-      flash.addColorStop(0.3, `rgba(${r},${g},${bl},${0.6 * (1 - b) ** 2})`);
-      flash.addColorStop(1, `rgba(${r},${g},${bl},0)`);
-      ctx.fillStyle = flash;
-      ctx.fillRect(cx - F, cy - F, F * 2, F * 2);
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.scale(1, Math.sin(TILT));
-      ctx.lineWidth = 2 + 10 * (1 - b);
-      ctx.strokeStyle = `rgba(${hot[0]},${hot[1]},${hot[2]},${0.5 * (1 - b)})`;
-      ctx.beginPath(); ctx.arc(0, 0, Math.max(width, height) * 0.9 * e, 0, Math.PI * 2); ctx.stroke();
-      ctx.restore();
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(vignette.c, 0, 0, width, height);
+      ctx.imageSmoothingQuality = 'low';
     };
 
-    // Places the galaxy's canvases for the burst: shrunk to k round the core, at the given opacity,
-    // and seen through a soft disc of the given radius, so the burst has no straight edges.
-    let fadeShown = ''; let placed = '';
-    const placeGalaxy = (k, alpha, core, reveal) => {
-      const level = clamp((frame - fadeFrom) / (NEBULA_EVERY - 1));
-      const shown = String(Math.round(alpha * level * 1000) / 1000);
+    // Shows the galaxy's canvases: the gas fading in over itself is handled per frame.
+    const showGalaxy = (alpha) => {
+      const value = alpha < 1 ? String(alpha) : '';
+      galaxy.forEach((el) => { el.style.opacity = value; });
+    };
+    let fadeShown = '';
+    const showFade = (value) => {
+      const shown = String(Math.round(value * 1000) / 1000);
       if (shown !== fadeShown) { fade.style.opacity = shown; fadeShown = shown; }
-      const key = k < 1 || alpha < 1 ? `${k}|${alpha}|${core[0]}|${core[1]}` : 'open';
-      if (key === placed) return;
-      placed = key;
-      const transform = k < 1 ? `scale(${k})` : '';
-      const origin = k < 1 ? `${core[0]}px ${core[1]}px` : '';
-      const mask = reveal ? `radial-gradient(circle at ${core[0]}px ${core[1]}px, #000 ${reveal * 0.55}px, transparent ${reveal}px)` : '';
-      galaxy.concat(fade).forEach((el) => {
-        el.style.transform = transform;
-        el.style.transformOrigin = origin;
-        el.style.webkitMaskImage = mask;
-        el.style.maskImage = mask;
-        if (el !== fade) el.style.opacity = alpha < 1 ? String(alpha) : '';
-      });
     };
     galaxy.concat(fade).forEach((el) => { el.style.opacity = '0'; });
 
@@ -1088,28 +1108,44 @@
         ['old', 'young', 'forming', 'dust', 'nova'].forEach((role) => scene.sprites[role].forEach((s) => {
           if (s) s.born = -Infinity;
         }));
-        redrawAll();
+        if (still) redrawAll();
+        else {
+          // While they fly the clouds are a blur of motion, so the gas is drawn at a lower resolution.
+          burst = 0;
+          nebula.width = Math.max(1, Math.round(view.width * FLIGHT_SCALE));
+          nebula.height = Math.max(1, Math.round(view.height * FLIGHT_SCALE));
+        }
       }
       const b = clamp((since - collapseMs) / burstMs);
-      // The galaxy grows to full size in the first half of the burst; the soft disc it is seen through
-      // goes on widening to the corners, so the shrunken canvases' edges never show.
-      const k = still ? 1 : 0.05 + 0.95 * ease(Math.min(1, b * 2));
-      const corner = Math.hypot(Math.max(core[0], width - core[0]), Math.max(core[1], height - core[1]));
-      const bright = still ? b : clamp(b * 2.5);
-      const edge = Math.min(core[0], width - core[0], core[1], height - core[1]);
-      const later = clamp(b * 2 - 1);
-      const reveal = b < 0.5 ? edge * (0.1 + 0.9 * ease(b * 2)) : edge + (corner * 1.9 - edge) * later * later * (3 - 2 * later);
-      placeGalaxy(k, bright, core, still || b >= 1 ? 0 : reveal);
+      const flying = !still && b < 1;
+      if (still) showGalaxy(b);
+      if (flying) {
+        // The clouds are on their way out: the whole gas is drawn every frame, unsharpened.
+        burst = b;
+        showGalaxy(1);
+        showFade(0);
+        for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part, true);
+        gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
+        drawNear(t);
+        if (frame % NEAR_EVERY === 0) occlude(t);
+        frame++;
+      } else {
+        if (burst < 1) {
+          // Settled: back to the steady redraw, and the vignette is gone for good.
+          burst = 1; vignette = null;
+          nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
+          nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+          redrawAll();
+        }
+        showFade(clamp((frame - fadeFrom) / (NEBULA_EVERY - 1)));
+        if (frame % NEAR_EVERY === 3) drawNear(t);        if (frame % NEAR_EVERY === 0) occlude(t);
+        drawNebula(t, frame % NEBULA_EVERY);
+        sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
+        frame++;
+      }
+      const bright = still ? b : 1;
 
-      if (frame % NEAR_EVERY === 3) drawNear(t);
-      if (frame % NEAR_EVERY === 0) occlude(t);
-      drawNebula(t, frame % NEBULA_EVERY);
-      sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
-      frame++;
-
-      // During the burst the stars, too, spread out from the core.
-      const R = ratio * k;
-      const ox = ratio * core[0] * (1 - k); const oy = ratio * core[1] * (1 - k);
+      const R = ratio; const ox = 0; const oy = 0;
       ctx.setTransform(R, 0, 0, R, ox, oy);
       ctx.globalCompositeOperation = 'lighter';
 
@@ -1196,7 +1232,7 @@
       });
 
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      if (!still && b < 1) drawBurst(b, core[0], core[1]);
+      if (flying) drawVignette(b, core);
       ctx.globalAlpha = 1;
     };
 
