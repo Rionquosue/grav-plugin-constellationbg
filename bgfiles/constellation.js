@@ -1,13 +1,15 @@
-// Cosmic background: a slowly turning 3D nebula of gas clouds and stars, drawn with WebGL2 (see
-// glRenderer) where the browser runs it on a graphics card, otherwise with the 2D canvas, as follows.
-// Everything is placed from the seed, so the same seed always gives the same sky. Moving the pointer
-// or a finger across it highlights the nearest constellation. Capped at 30 frames a second. The gas
-// moves by at most two pixels a second, so it is drawn at half resolution, a 24th at a time so no
-// single frame carries it, then sharpened (in a worker where the page allows one) onto its own
-// canvas, which the browser scales up. The cloud sprites are marched at a lower resolution still,
-// then enlarged and sharpened. A still field
-// of faint distant stars has its own canvas, drawn only when the size changes, and the birth clouds
-// have another, redrawn with the gas.
+// Cosmic background: a slowly turning 3D nebula of gas clouds and stars. Everything is placed from
+// the seed, so the same seed always gives the same sky. Moving the pointer or a finger across it
+// highlights the nearest constellation. Capped at 30 frames a second. The cloud sprites are marched
+// at a low resolution in a pool of workers, then enlarged and sharpened, and kept in IndexedDB.
+// - WebGL2 (see glRenderer), where the browser runs it on a graphics card: one canvas. The whole gas
+//   is drawn every frame at full resolution from sprites built at twice the canvas renderer's
+//   resolution, then sharpened as it is composed with the distant stars, birth clouds and stars.
+// - The 2D canvas, everywhere else. The gas moves by at most two pixels a second, so it is drawn at
+//   half resolution, a 24th at a time so no single frame carries it, then sharpened (in a worker
+//   where the page allows one) onto canvases that crossfade, which the browser scales up. A still
+//   field of faint distant stars has its own canvas, drawn only when the size changes; the birth
+//   clouds are elements moved by CSS transforms; the stars are drawn on the top canvas.
 (() => {
   const FRAME_MS = 1000 / 30;
   const NEBULA_EVERY = 24;
@@ -1007,13 +1009,13 @@ float luma(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
 void main() {
   vec3 c = texture(uGas, vUv).rgb;
   if (uAmount > 0.0) {
-    float blur = 0.0;
-    for (int y = -1; y <= 1; y++) {
-      for (int x = -1; x <= 1; x++) {
-        blur += float((2 - abs(x)) * (2 - abs(y))) * luma(texture(uGas, vUv + vec2(x, y) * uTexel).rgb);
-      }
-    }
-    c = clamp(c + (luma(c) - blur / 16.0) * uAmount, 0.0, 1.0);
+    // The [1 2 1] x [1 2 1] / 16 blur in four filtered samples: each, half a texel off the centre
+    // diagonally, averages four texels, and together they weigh the centre 4, the sides 2 and the
+    // corners 1. Exact while the gas is drawn at the screen's size, so pixels sit on texel centres.
+    vec2 h = 0.5 * uTexel;
+    vec3 blur = texture(uGas, vUv + vec2(-h.x, -h.y)).rgb + texture(uGas, vUv + vec2(h.x, -h.y)).rgb
+      + texture(uGas, vUv + vec2(-h.x, h.y)).rgb + texture(uGas, vUv + h).rgb;
+    c = clamp(c + (luma(c) - luma(blur) * 0.25) * uAmount, 0.0, 1.0);
   }
   vec4 f = texture(uField, vUv);
   o = vec4(c * (1.0 - f.a) + f.rgb, 1.0);
