@@ -1,3 +1,9 @@
+# v0.1.1
+## 12/05/2026
+
+1. [](#bugfix)
+    * A background in a hidden element (such as a closed Wingspread product view) no longer throws errors; it is drawn once it is shown
+
 # v0.1.0
 ## 12/05/2026
 
