@@ -14,6 +14,7 @@
   const GAS_SCALE = 0.5;
   const NEAR_EVERY = 6;
   const FLIGHT_SCALE = 0.25;
+  const OCCLUDE_CELL = 64;
   const MAX_PIXELS = 2200000;
   const TILT = 1.05;
   const CAMERA = 2.2;
@@ -814,6 +815,13 @@
       return [width / 2 + (x - camX) * scale, height / 2 - (ty - camY) * scale, scale * grow];
     };
 
+    // Whether a sprite of side s centred on p, turned any way, reaches the screen: half its diagonal,
+    // and a pixel or two for smoothing, from the edges.
+    const reaches = (p, s) => {
+      const reach = s * 0.71 + 2;
+      return p[0] + reach >= 0 && p[0] - reach <= width && p[1] + reach >= 0 && p[1] - reach <= height;
+    };
+
     // One sixth of a gas redraw: the first part clears, lays the glow and sorts the clouds far to
     // near, so each dims only what lies behind it; the last part shows the result.
     let gasTime = 0;
@@ -827,7 +835,7 @@
         order = [];
         scene.clouds.forEach((c) => {
           const p = project(c.r, c.a, c.y, t);
-          if (p) order.push({ c, p, key: c.haze ? 0 : p[2] });
+          if (p && reaches(p, c.size * p[2] * 2)) order.push({ c, p, key: c.haze ? 0 : p[2] });
         });
         order.sort((x, y) => x.key - y.key);
       }
@@ -918,7 +926,7 @@
       scene.novas.forEach((n) => {
         const p = project(n.r, n.a, n.y, t);
         const sprite = scene.sprites.nova[n.pick];
-        if (!p || !sprite) return;
+        if (!p || !sprite || !reaches(p, n.size * p[2] * 2)) return;
         drawVolume(cctx, sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio, core);
       });
     };
@@ -948,11 +956,31 @@
         const p = project(n.r, n.a, n.y, t);
         if (p) add(scene.sprites.nova[n.pick], p, n.size, n.flip, n.alpha);
       });
+      // The clouds are filed in a grid of screen cells by the square each can cover, in their order, so
+      // a point is tested only against the clouds filed in its cell. A point off the grid, which reaches
+      // a quarter of the screen past each edge, is tested against them all.
+      const left = -width * 0.25; const top = -height * 0.25;
+      const cols = Math.max(1, Math.ceil((width * 1.5) / OCCLUDE_CELL));
+      const rows = Math.max(1, Math.ceil((height * 1.5) / OCCLUDE_CELL));
+      const cells = new Array(cols * rows);
+      const cellOf = (v, start, count) => Math.min(count - 1, Math.max(0, Math.floor((v - start) / OCCLUDE_CELL)));
+      covers.forEach((o) => {
+        if (o.x + o.reach < left || o.y + o.reach < top) return;
+        if (o.x - o.reach >= left + cols * OCCLUDE_CELL || o.y - o.reach >= top + rows * OCCLUDE_CELL) return;
+        const c0 = cellOf(o.x - o.reach, left, cols); const c1 = cellOf(o.x + o.reach, left, cols);
+        const r0 = cellOf(o.y - o.reach, top, rows); const r1 = cellOf(o.y + o.reach, top, rows);
+        for (let r = r0; r <= r1; r++) {
+          for (let c = c0; c <= c1; c++) (cells[r * cols + c] ||= []).push(o);
+        }
+      });
+      const none = [];
       const dim = (r, a, y) => {
         const p = project(r, a, y, t);
         if (!p) return 1;
+        const col = Math.floor((p[0] - left) / OCCLUDE_CELL); const row = Math.floor((p[1] - top) / OCCLUDE_CELL);
+        const near = col < 0 || row < 0 || col >= cols || row >= rows ? covers : (cells[row * cols + col] || none);
         let through = 1;
-        for (const o of covers) {
+        for (const o of near) {
           if (o.depth <= p[2]) continue;
           const dx = p[0] - o.x; const dy = p[1] - o.y;
           if (dx > o.reach || dx < -o.reach || dy > o.reach || dy < -o.reach) continue;
