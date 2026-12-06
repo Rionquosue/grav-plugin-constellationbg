@@ -325,8 +325,10 @@
   //   2006), on every lump the light reaches, while lumps behind lie in shadow.
   // - View: each pixel looks through the volume, the glow of each step dimmed by the gas in front of
   //   it (Scratchapixel, volume rendering). What lies behind shows through as much as the gas lets it.
-  // Returns two sprites: the absorbing body, drawn over what is behind, and the glow, added on top.
-  const volumeCloud = async (n3, rand, look) => {
+  // Returns the pixels of two sprites: the absorbing body (its alpha; its colour is look.dark), drawn
+  // over what is behind, and the glow (RGBA), added on top; and the cover map. It needs no page, so it
+  // runs in a worker too; pause() lets the page breathe when it runs on the page's own thread.
+  const volumePixels = async (n3, rand, look, pause) => {
     const N = look.size; const D = look.depth;
     const px = 2 / N; const dz = 2 / D; const plane = N * N;
     const { shape, warp, bump } = look;
@@ -382,7 +384,7 @@
           else if (look.haloGain) halo[i] = Math.exp(s / 0.05) * edge;
         }
       }
-      if (z % 3 === 2) await breathe();
+      if (z % 3 === 2) await pause();
     }
     // The core's light at each point, after the gas between it and the core has taken its share.
     const light = new Float32Array(plane * D);
@@ -422,21 +424,17 @@
     const S = N * 2;
     const big = sharpen(enlarge(glow, N, 3), S, 3, look.sharpen);
     const bigCover = sharpen(enlarge(cover, N, 1), S, 1, look.sharpen);
-    const absorb = canvas(S, S); const emit = canvas(S, S);
-    const ga = absorb.getContext('2d'); const ge = emit.getContext('2d');
-    const ia = ga.createImageData(S, S); const ie = ge.createImageData(S, S);
+    const emit = new Uint8ClampedArray(S * S * 4); const absorb = new Uint8ClampedArray(S * S);
     for (let i = 0; i < S * S; i++) {
       const cr = big[i * 3]; const cg = big[i * 3 + 1]; const cb = big[i * 3 + 2];
       const a = Math.min(1, Math.max(cr, cg, cb) / 255);
       const j = i * 4;
-      if (a > 0) { ie.data[j] = cr / a; ie.data[j + 1] = cg / a; ie.data[j + 2] = cb / a; ie.data[j + 3] = a * 255; }
-      ia.data[j] = dark[0]; ia.data[j + 1] = dark[1]; ia.data[j + 2] = dark[2];
-      ia.data[j + 3] = clamp(bigCover[i]) * 255;
+      if (a > 0) { emit[j] = cr / a; emit[j + 1] = cg / a; emit[j + 2] = cb / a; emit[j + 3] = a * 255; }
+      absorb[i] = clamp(bigCover[i]) * 255;
     }
-    ga.putImageData(ia, 0, 0); ge.putImageData(ie, 0, 0);
     // What the cloud covers, kept so the stars behind it can be dimmed.
     for (let i = 0; i < plane; i++) cover[i] = clamp(cover[i]);
-    return { absorb, emit, cover, N };
+    return { absorb, emit, cover, N, dark: dark.slice() };
   };
 
   // A round glow: a bright core fading out through the colour.
@@ -659,12 +657,12 @@
     return { sprites, clouds, births, novas, stars, constellations, field };
   };
 
-  // Builds the volume clouds' sprites, one at a time and in short steps so the page stays responsive,
-  // birth clouds first. Each cloud appears as soon as its sprite is ready.
-  const growClouds = async (sprites) => {
-    const n3 = noiseField3(random(settings.seed ^ 0x27d4eb2f));
-    const shapeRand = random(settings.seed ^ 0x9e3779b9);
-    const c = settings.colors;
+  // The volume clouds' jobs, in order, birth clouds first, each with its look, from the seed and the
+  // colours; and the noise and random stream they share.
+  const cloudPlan = (seed, colors, counts) => {
+    const n3 = noiseField3(random(seed ^ 0x27d4eb2f));
+    const shapeRand = random(seed ^ 0x9e3779b9);
+    const c = colors;
     // The core's light, which the clouds' glowing skins take on, and the cool glow of the gas boiling
     // off them.
     const starlight = mix(rgb(c.star_birth), [255, 240, 220], 0.4);
@@ -690,7 +688,7 @@
       }]);
     }
     for (const [role, warmth] of [['young', 0.4], ['old', 0.45], ['forming', 0.55]]) {
-      for (let i = 0; i < sprites[role].length; i++) {
+      for (let i = 0; i < counts[role]; i++) {
         jobs.push([role, i, {
           size: 88, depth: 12, sharpen: 1.2, warp: 0.6, bump: 0.5, streak: 0.4, soft: 0.1, sigmaLight: 20, sigmaView: 4,
           rimGain: 0.6, bodyGain: 0.35, haloGain: 0.9, rim: mix(rgb(c[role]), starlight, warmth), body: rgb(c[role]),
@@ -698,12 +696,131 @@
         }]);
       }
     }
+    return { n3, shapeRand, jobs };
+  };
+
+  // Builds the volume clouds in order, handing each one's pixels to done(role, index, pixels). Jobs in
+  // skip ("role:index") are passed over, though their draws on the random stream are still made, so
+  // the rest come out as they would have.
+  const generateClouds = async (seed, colors, counts, skip, pause, done) => {
+    const { n3, shapeRand, jobs } = cloudPlan(seed, colors, counts);
     for (const [role, i, look] of jobs) {
-      const sprite = await volumeCloud(n3, shapeRand, look);
+      if (skip.has(`${role}:${i}`)) { shapeRand(); shapeRand(); shapeRand(); continue; }
+      await done(role, i, await volumePixels(n3, shapeRand, look, pause));
+      await pause();
+    }
+  };
+
+  // The source of everything the cloud builder runs, for the worker. Its hash names the cache, so a
+  // change to the builder leaves the old clouds behind.
+  const CLOUD_CODE = `const NOISE3_SCALE = ${NOISE3_SCALE};
+    const random = ${random}; const rgb = ${rgb}; const mix = ${mix}; const clamp = ${clamp};
+    const noiseField3 = ${noiseField3}; const clumpShape = ${clumpShape}; const tubes = ${tubes};
+    const laneShape = ${laneShape}; const pillarShape = ${pillarShape}; const enlarge = ${enlarge};
+    const sharpen = ${sharpen}; const volumePixels = ${volumePixels}; const cloudPlan = ${cloudPlan};
+    const generateClouds = ${generateClouds};`;
+  const cloudCodeHash = (() => {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < CLOUD_CODE.length; i++) { h ^= CLOUD_CODE.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return h.toString(36);
+  })();
+
+  // A worker that builds the clouds off the page's own thread, posting each as it is done. Null where
+  // workers can't be made.
+  const cloudWorker = () => {
+    try {
+      const code = `${CLOUD_CODE}
+        onmessage = async (e) => {
+          const { seed, colors, counts, skip } = e.data;
+          await generateClouds(seed, colors, counts, new Set(skip), () => null, (role, i, px) => {
+            postMessage({ role, i, px }, [px.absorb.buffer, px.emit.buffer, px.cover.buffer]);
+          });
+          postMessage({ done: true });
+        };`;
+      return new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+    } catch (e) {
+      return null;
+    }
+  };
+
+  // Clouds kept between visits, in IndexedDB, under the builder's hash, the seed and the colours.
+  // Anything kept under another name is cleared out. Every step gives up quietly where storage isn't
+  // allowed, and the whole of it after CACHE_WAIT_MS, so a stuck database never holds up the clouds.
+  const CACHE_WAIT_MS = 1500;
+  const cloudCache = (name) => Promise.race([
+    openCloudCache(name),
+    new Promise((resolve) => { setTimeout(() => resolve({ kept: new Map(), put: () => {} }), CACHE_WAIT_MS); }),
+  ]);
+  const openCloudCache = async (name) => {
+    const ask = (request) => new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+    });
+    try {
+      const open = indexedDB.open('constellationbg', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore('clouds');
+      const db = await ask(open);
+      const store = (mode) => db.transaction('clouds', mode).objectStore('clouds');
+      const keys = await ask(store('readonly').getAllKeys());
+      const stale = keys.filter((k) => !String(k).startsWith(`${name}|`));
+      if (stale.length) { const st = store('readwrite'); stale.forEach((k) => st.delete(k)); }
+      const kept = new Map();
+      await Promise.all(keys.filter((k) => String(k).startsWith(`${name}|`)).map(async (k) => {
+        kept.set(String(k).slice(name.length + 1), await ask(store('readonly').get(k)));
+      }));
+      return { kept, put: (job, px) => { try { store('readwrite').put(px, `${name}|${job}`); } catch (e) { /* full or closed */ } } };
+    } catch (e) {
+      return { kept: new Map(), put: () => {} };
+    }
+  };
+
+  // The sprites for a cloud's pixels.
+  const spritesFor = (px) => {
+    const S = px.N * 2;
+    const absorb = canvas(S, S); const emit = canvas(S, S);
+    const body = new ImageData(S, S);
+    for (let i = 0; i < S * S; i++) {
+      body.data[i * 4] = px.dark[0]; body.data[i * 4 + 1] = px.dark[1]; body.data[i * 4 + 2] = px.dark[2];
+      body.data[i * 4 + 3] = px.absorb[i];
+    }
+    absorb.getContext('2d').putImageData(body, 0, 0);
+    emit.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px.emit), S, S), 0, 0);
+    return { absorb, emit, cover: px.cover, N: px.N };
+  };
+
+  // Fills the volume clouds' sprite slots: those kept from an earlier visit at once, the rest built
+  // in a worker (or, failing that, in short steps on the page's own thread), birth clouds first. Each
+  // cloud appears as soon as its sprite is ready.
+  const growClouds = async (sprites) => {
+    const roles = ['nova', 'dust', 'young', 'old', 'forming'];
+    const counts = Object.fromEntries(roles.map((r) => [r, sprites[r].length]));
+    const { seed, colors } = settings;
+    const cache = await cloudCache(`${cloudCodeHash}|${seed}|${JSON.stringify(colors)}`);
+    const have = new Set();
+    const place = (role, i, px) => {
+      const sprite = spritesFor(px);
       sprite.born = performance.now();
       sprites[role][i] = sprite;
-      await breathe();
-    }
+      have.add(`${role}:${i}`);
+    };
+    roles.forEach((role) => sprites[role].forEach((_, i) => {
+      const px = cache.kept.get(`${role}:${i}`);
+      if (px && px.absorb && px.emit && px.cover) place(role, i, px);
+    }));
+    const total = roles.reduce((n, r) => n + counts[r], 0);
+    if (have.size === total) return;
+    const made = (role, i, px) => { cache.put(`${role}:${i}`, px); place(role, i, px); };
+    const onPage = () => generateClouds(seed, colors, counts, new Set(have), breathe, made);
+    const worker = cloudWorker();
+    if (!worker) { await onPage(); return; }
+    await new Promise((resolve) => {
+      worker.onmessage = (e) => {
+        if (e.data.done) { worker.terminate(); resolve(); return; }
+        made(e.data.role, e.data.i, e.data.px);
+      };
+      // If the worker fails, the page builds whatever it hadn't finished.
+      worker.onerror = (e) => { e.preventDefault(); worker.terminate(); onPage().then(resolve); };
+      worker.postMessage({ seed, colors, counts, skip: [...have] });
+    });
   };
 
   let scene = null;
