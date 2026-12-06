@@ -1179,7 +1179,10 @@ void main() { o = uColor; }`;
 
     // This frame's instances, 16 numbers each, in groups that share a texture.
     const groups = () => ({ map: new Map() });
-    const frame = { gas: [], gasN: 0, novas: groups(), sprites: groups(), lines: [], linesN: 0 };
+    const frame = { gas: [], gasN: 0, sprites: groups(), lines: [], linesN: 0 };
+    // Birth clouds are laid over each other, so they keep the scene's order: a run per stretch of
+    // the same sprite.
+    const novaRuns = []; let novaRunN = 0;
     let all = new Float32Array(16 * 1024);
     const group = (g, key) => {
       let list = g.map.get(key);
@@ -1252,7 +1255,13 @@ void main() { o = uColor; }`;
       },
       nova(sprite, x, y, ax, ay, bx, by, alpha) {
         if (!res) return;
-        put(group(frame.novas, novaPixels(sprite)), x, y, ax, ay, bx, by, 1, 0, alpha, 0, 0, 0, 0, 0, 0, 0);
+        const source = novaPixels(sprite);
+        let run = novaRunN ? novaRuns[novaRunN - 1] : null;
+        if (!run || run.source !== source) {
+          run = novaRuns[novaRunN] || (novaRuns[novaRunN] = { data: [], n: 0 });
+          run.source = source; run.n = 0; novaRunN += 1;
+        }
+        put(run, x, y, ax, ay, bx, by, 1, 0, alpha, 0, 0, 0, 0, 0, 0, 0);
       },
       sprite(source, x, y, ax, ay, bx, by, alpha) {
         if (!res || alpha <= 0) return;
@@ -1264,7 +1273,8 @@ void main() { o = uColor; }`;
       },
       // Draws the frame: w × h is the view in CSS pixels, core the gas's core there.
       render(w, h, core, glow, sharpen, galaxy) {
-        const lists = [gasList, ...frame.novas.map.values(), ...frame.sprites.map.values(), lineList];
+        const runs = novaRuns.slice(0, novaRunN); novaRunN = 0;
+        const lists = [gasList, ...runs, ...frame.sprites.map.values(), lineList];
         if (!res) { lists.forEach((l) => { l.n = 0; }); return; }
         uploadField();
         if (res.mips) { gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); res.mips = false; }
@@ -1331,7 +1341,7 @@ void main() { o = uColor; }`;
         full(res.compose);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        frame.novas.map.forEach((l, source) => quads(res.sprite, l, texture(source)));
+        runs.forEach((l) => quads(res.sprite, l, texture(l.source)));
         if (galaxy < 1) {
           gl.useProgram(res.solid.p);
           gl.uniform4f(res.solid.u.uColor, 0, 0, 0, 1 - galaxy);
