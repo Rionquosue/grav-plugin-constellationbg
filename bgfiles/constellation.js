@@ -27,6 +27,13 @@
   // The camera drifts slowly, so nearer clouds and stars slide past farther ones.
   const DRIFT = 0.06;
   // The opening: a singularity holds until the clouds are built, then collapses and bursts out.
+  // Moving to another page of the site starts the script afresh, so the galaxy's clock is kept for the
+  // session, and once the opening has played, later pages show the galaxy straight away.
+  const CLOCK_KEY = 'constellationbg:clock'; const OPENED_KEY = 'constellationbg:opened';
+  const session = {
+    get: (key) => { try { return window.sessionStorage.getItem(key); } catch (e) { return null; } },
+    set: (key, value) => { try { window.sessionStorage.setItem(key, value); } catch (e) { /* not allowed */ } },
+  };
   const HOLD_MIN_MS = 1200; const HOLD_MAX_MS = 10000; const COLLAPSE_MS = 600; const BURST_MS = 2200;
   // Brings the 3D noise to the same spread as the flat noise (measured).
   const NOISE3_SCALE = 0.72;
@@ -1139,6 +1146,19 @@
     let loadedAt = null; let collapseAt = null; let opened = false;
     Promise.race([scene.ready, new Promise((resolve) => { setTimeout(resolve, HOLD_MAX_MS); })])
       .then(() => { loadedAt = performance.now(); });
+    // A later page of the session: no opening. The galaxy shows at once, and the clouds, kept from the
+    // last page, are drawn in full the moment they are loaded.
+    const returning = session.get(OPENED_KEY) === '1';
+    let marked = returning;
+    if (returning) {
+      collapseAt = -Infinity;
+      scene.ready.then(() => {
+        ['old', 'young', 'forming', 'dust', 'nova'].forEach((role) => scene.sprites[role].forEach((s) => {
+          if (s) s.born = -Infinity;
+        }));
+        if (width >= 1 && height >= 1) redrawAll();
+      });
+    }
     const birthRgb = rgb(settings.colors.star_birth);
     const hot = mix(birthRgb, [255, 248, 230], 0.6);
     const motes = Array.from({ length: 48 }, (_, i) => ({
@@ -1257,8 +1277,11 @@
     };
 
     // Shows the galaxy's canvases: the gas fading in over itself is handled per frame.
+    let galaxyShown = null;
     const showGalaxy = (alpha) => {
       const value = alpha < 1 ? String(alpha) : '';
+      if (value === galaxyShown) return;
+      galaxyShown = value;
       galaxy.forEach((el) => { el.style.opacity = value; });
     };
     let fadeShown = '';
@@ -1313,6 +1336,7 @@
         }
       }
       const b = clamp((since - collapseMs) / burstMs);
+      if (b >= 1 && !marked) { marked = true; session.set(OPENED_KEY, '1'); }
       const flying = !still && b < 1;
       if (still) showGalaxy(b);
       if (flying) {
@@ -1326,6 +1350,7 @@
         if (frame % NEAR_EVERY === 0) occlude(t);
         frame++;
       } else {
+        if (!still) showGalaxy(1);
         if (burst < 1) {
           // Settled: back to the steady redraw, and the vignette is gone for good.
           burst = 1; vignette = null;
@@ -1334,7 +1359,8 @@
           redrawAll();
         }
         showFade(clamp((frame - fadeFrom) / (NEBULA_EVERY - 1)));
-        if (frame % NEAR_EVERY === 3) drawNear(t);        if (frame % NEAR_EVERY === 0) occlude(t);
+        if (frame % NEAR_EVERY === 3) drawNear(t);
+        if (frame % NEAR_EVERY === 0) occlude(t);
         drawNebula(t, frame % NEBULA_EVERY);
         sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
         frame++;
@@ -1451,7 +1477,16 @@
 
     new ResizeObserver(resize).observe(view);
     new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; }).observe(view);
-    begun = performance.now();
+    // The clock carries on from the last page, as if the galaxy had kept turning in between.
+    let carried = 0;
+    try {
+      const kept = JSON.parse(session.get(CLOCK_KEY) || 'null');
+      if (kept && Number.isFinite(kept.t) && Number.isFinite(kept.wall)) carried = Math.max(0, kept.t + (Date.now() - kept.wall) / 1000);
+    } catch (e) { carried = 0; }
+    begun = performance.now() - carried * 1000;
+    window.addEventListener('pagehide', () => {
+      session.set(CLOCK_KEY, JSON.stringify({ t: (performance.now() - begun) / 1000, wall: Date.now() }));
+    });
     resize();
     requestAnimationFrame(loop);
   };
