@@ -1048,21 +1048,45 @@
     // enlarged, which blurs it. Dropped once the burst is over.
     const vnoise = noiseField(random(settings.seed ^ 0x5bd1e995));
     let vignette = null;
-    const drawVignette = (b, core) => {
-      if (!vignette) {
-        const w = 160; const h = Math.max(2, Math.round((160 * height) / width));
+    // The noise only slides across the mask as the burst goes on, so it is worked out once, on a tile
+    // VIGNETTE_DETAIL times finer than the mask and wide enough for the slide, and read back with
+    // bilinear interpolation each frame.
+    const VIGNETTE_DETAIL = 2; const SLIDE_X = 16; const SLIDE_Y = 10;
+    // Builds the tile, during the collapse, where frames are light, rather than in the burst's first.
+    const prepareVignette = () => {
+      const w = 160; const h = Math.max(2, Math.round((160 * height) / width));
+      if (!vignette || vignette.h !== h) {
         vignette = { c: canvas(w, h), w, h };
         vignette.g = vignette.c.getContext('2d');
         vignette.image = vignette.g.createImageData(w, h);
+        const D = VIGNETTE_DETAIL;
+        const tw = (w + SLIDE_X) * D + 2; const th = (h + SLIDE_Y) * D + 2;
+        const tile = new Float32Array(tw * th);
+        for (let y = 0; y < th; y++) {
+          for (let x = 0; x < tw; x++) tile[y * tw + x] = (vnoise((x / D) * 0.05, (y / D - SLIDE_Y) * 0.05, 4) - 0.47) / 0.12;
+        }
+        Object.assign(vignette, { tile, tw });
       }
-      const { w, h, image } = vignette;
+    };
+    const drawVignette = (b, core) => {
+      prepareVignette();
+      const { w, h, image, tile, tw } = vignette;
+      const D = VIGNETTE_DETAIL;
       const corner = Math.hypot(Math.max(core[0], width - core[0]), Math.max(core[1], height - core[1]));
       const reach = -0.3 + 2.1 * ease(b);
       const cx = (core[0] / width) * w; const cy = (core[1] / height) * h; const unit = (corner / width) * w;
+      // Where the mask's first pixel falls on the tile this frame, and the interpolation weights.
+      const ox = SLIDE_X * b * D; const oy = (SLIDE_Y - SLIDE_Y * b) * D;
+      const bx = Math.floor(ox); const by = Math.floor(oy);
+      const fx = ox - bx; const fy = oy - by;
       for (let j = 0; j < h; j++) {
+        const row = (j * D + by) * tw + bx;
+        const dy = j - cy;
         for (let i = 0; i < w; i++) {
-          const d = Math.hypot(i - cx, j - cy) / unit;
-          const n = (vnoise(i * 0.05 + b * 0.8, j * 0.05 - b * 0.5, 4) - 0.47) / 0.12;
+          const k = row + i * D;
+          const n = (tile[k] * (1 - fx) + tile[k + 1] * fx) * (1 - fy) + (tile[k + tw] * (1 - fx) + tile[k + tw + 1] * fx) * fy;
+          const dx = i - cx;
+          const d = Math.sqrt(dx * dx + dy * dy) / unit;
           const e = clamp((d + n * 0.14 - reach + 0.45) / 0.5);
           image.data[(j * w + i) * 4 + 3] = e * e * (3 - 2 * e) * 255;
         }
@@ -1110,7 +1134,10 @@
 
       // Waiting and collapsing: only the singularity, while the clouds are built.
       if (since < collapseMs) {
-        if (!still) drawSingularity(t, since < 0 ? 0 : since / collapseMs, core[0], core[1]);
+        if (!still) {
+          if (since >= 0) prepareVignette();
+          drawSingularity(t, since < 0 ? 0 : since / collapseMs, core[0], core[1]);
+        }
         ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
         return;
       }
