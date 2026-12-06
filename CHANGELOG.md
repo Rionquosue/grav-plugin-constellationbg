@@ -1,3 +1,13 @@
+# v0.1.4
+## 12/06/2026
+
+1. [](#improved)
+    * The clouds are built in up to four background workers at once: on a first visit the clouds are ready in under half the time with WebGL, and a third sooner with the canvas
+    * WebGL: the clouds are handed to the graphics card while the singularity holds, so the first frame of the galaxy no longer stalls; the sharpening reads four samples instead of nine (same result); the canvas renderer's unused surfaces and worker are no longer made (about 45 MB less memory)
+    * Later visits read the kept clouds in one step, and the canvas and WebGL renderers' clouds are both kept, so switching renderer doesn't rebuild them
+2. [](#bugfix)
+    * WebGL: overlapping birth clouds are layered in the same order as with the canvas
+
 # v0.1.3
 ## 12/06/2026
 
