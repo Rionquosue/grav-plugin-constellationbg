@@ -22,6 +22,10 @@
   const POINTER_IDLE_MS = 2500;
   // How strongly the enlarged gas is sharpened.
   const SHARPEN = 1.2;
+  // The camera drifts slowly, so nearer clouds and stars slide past farther ones.
+  const DRIFT = 0.06;
+  // The opening: a singularity holds until the clouds are built, then collapses and bursts out.
+  const HOLD_MIN_MS = 1200; const HOLD_MAX_MS = 10000; const COLLAPSE_MS = 600; const BURST_MS = 1800;
   // Brings the 3D noise to the same spread as the flat noise (measured).
   const NOISE3_SCALE = 0.72;
 
@@ -428,7 +432,9 @@
       ia.data[j + 3] = clamp(bigCover[i]) * 255;
     }
     ga.putImageData(ia, 0, 0); ge.putImageData(ie, 0, 0);
-    return { absorb, emit };
+    // What the cloud covers, kept so the stars behind it can be dimmed.
+    for (let i = 0; i < plane; i++) cover[i] = clamp(cover[i]);
+    return { absorb, emit, cover, N };
   };
 
   // A round glow: a bright core fading out through the colour.
@@ -685,10 +691,16 @@
     if (!view || !gas || !field || !near) return;
     if (!scene) {
       scene = buildScene();
-      growClouds(scene.sprites);
+      scene.ready = growClouds(scene.sprites);
     }
     const ctx = view.getContext('2d');
+    // Each gas redraw fades in over the last on a second canvas, so the clouds glide rather than step.
+    const fade = document.createElement('canvas');
+    fade.className = 'constellation-gas constellation-gas-next';
+    gas.after(fade);
     const gctx = gas.getContext('2d');
+    const fadeCtx = fade.getContext('2d');
+    let fadeFrom = -Infinity;
     const nebula = canvas(1, 1);
     const nctx = nebula.getContext('2d');
     // The gas, copied to the gas canvas's size, then sharpened, in a worker where the page allows
@@ -738,8 +750,8 @@
       view.height = Math.max(1, Math.round(height * ratio));
       nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
       nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
-      big.width = gas.width = Math.max(1, Math.round(view.width * GAS_SCALE));
-      big.height = gas.height = Math.max(1, Math.round(view.height * GAS_SCALE));
+      big.width = gas.width = fade.width = Math.max(1, Math.round(view.width * GAS_SCALE));
+      big.height = gas.height = fade.height = Math.max(1, Math.round(view.height * GAS_SCALE));
       soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
       field.width = near.width = view.width; field.height = near.height = view.height;
@@ -752,9 +764,15 @@
         fctx.fill();
       });
       // A new size clears the gas canvas, so the whole gas is redrawn at once.
+      redrawAll();
+    };
+
+    const redrawAll = () => {
       const t = (performance.now() - begun) / 1000;
       for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
       gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
+      fadeCtx.drawImage(nebula, 0, 0, fade.width, fade.height);
+      fadeFrom = -Infinity;
       drawNear(t);
       frame = 0;
     };
@@ -770,17 +788,21 @@
       const depth = CAMERA - tz;
       if (depth < 0.2) return null;
       const scale = focal / depth;
-      return [width / 2 + x * scale, height / 2 - ty * scale, scale];
+      const camX = DRIFT * Math.sin((2 * Math.PI * t) / 97);
+      const camY = DRIFT * 0.7 * Math.sin((2 * Math.PI * t) / 131 + 1);
+      return [width / 2 + (x - camX) * scale, height / 2 - (ty - camY) * scale, scale];
     };
 
     // One sixth of a gas redraw: the first part clears, lays the glow and sorts the clouds far to
     // near, so each dims only what lies behind it; the last part shows the result.
     let gasTime = 0;
     let order = [];
+    let gasCore = [0, 0];
     const drawNebula = (t, part) => {
       const w = nebula.width; const h = nebula.height; const k = w / width;
       if (part === 0) {
         gasTime = t;
+        gasCore = project(0, 0, 0, t);
         order = [];
         scene.clouds.forEach((c) => {
           const p = project(c.r, c.a, c.y, t);
@@ -794,7 +816,11 @@
         drawClouds(from, to, k);
         if (part === NEBULA_EVERY - 1) {
           // Show the last redraw, now sharpened, and start sharpening this one.
-          if (ready && ready.width === gas.width && ready.height === gas.height) gctx.putImageData(ready, 0, 0);
+          if (ready && ready.width === gas.width && ready.height === gas.height) {
+            gctx.drawImage(fade, 0, 0);
+            fadeCtx.putImageData(ready, 0, 0);
+            fadeFrom = frame;
+          }
           ready = null;
           sharpenGas();
         }
@@ -803,7 +829,8 @@
       nctx.globalCompositeOperation = 'source-over';
       nctx.fillStyle = '#000';
       nctx.fillRect(0, 0, w, h);
-      const grad = nctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.max(w, h) * 0.75);
+      const gx = gasCore[0] * k; const gy = gasCore[1] * k;
+      const grad = nctx.createRadialGradient(gx, gy, 0, gx, gy, Math.max(w, h) * 0.75);
       grad.addColorStop(0, `rgba(${glow[0]},${glow[1]},${glow[2]},1)`);
       grad.addColorStop(1, `rgba(${glow[0]},${glow[1]},${glow[2]},0)`);
       nctx.fillStyle = grad;
@@ -812,11 +839,11 @@
     };
 
     // A volume cloud is turned so the side its light comes from faces the bright core.
-    const drawVolume = (g, sprite, x, y, s, flip, alpha, shade, scale) => {
+    const drawVolume = (g, sprite, x, y, s, flip, alpha, shade, scale, core) => {
       // A cloud whose sprite has just been built fades in.
       const fresh = clamp((performance.now() - sprite.born) / 1500);
       alpha *= fresh; shade *= fresh;
-      const turn = Math.atan2(height / 2 - y / scale, width / 2 - x / scale);
+      const turn = Math.atan2(core[1] - y / scale, core[0] - x / scale);
       const cos = Math.cos(turn); const sin = Math.sin(turn);
       g.setTransform(cos, sin, -sin * flip, cos * flip, x, y);
       g.globalCompositeOperation = 'source-over';
@@ -841,7 +868,7 @@
           nctx.globalAlpha = c.alpha * near;
           nctx.drawImage(sprite, p[0] * k - s / 2, p[1] * k - s / 2, s, s);
         } else {
-          drawVolume(nctx, sprite, p[0] * k, p[1] * k, s, c.flip, c.alpha * near, c.shade * near, k);
+          drawVolume(nctx, sprite, p[0] * k, p[1] * k, s, c.flip, c.alpha * near, c.shade * near, k, gasCore);
           nctx.setTransform(1, 0, 0, 1, 0, 0);
         }
       }
@@ -854,65 +881,280 @@
     const drawNear = (t) => {
       cctx.setTransform(1, 0, 0, 1, 0, 0);
       cctx.clearRect(0, 0, near.width, near.height);
+      const core = project(0, 0, 0, t);
       scene.novas.forEach((n) => {
         const p = project(n.r, n.a, n.y, t);
         const sprite = scene.sprites.nova[n.pick];
         if (!p || !sprite) return;
-        drawVolume(cctx, sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio);
+        drawVolume(cctx, sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio, core);
       });
     };
 
+    // The stars are drawn over the gas, so each is dimmed by the clouds in front of it, by how much of
+    // the light behind them each cloud stops where the star lies.
+    const occlude = (t) => {
+      const core = project(0, 0, 0, t);
+      const now = performance.now();
+      const covers = [];
+      const add = (sprite, p, size, flip, shade) => {
+        if (!sprite || !sprite.cover || shade <= 0.01) return;
+        const s = size * p[2] * 2;
+        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
+        covers.push({
+          x: p[0], y: p[1], s, reach: s * 0.71, depth: p[2], cos: Math.cos(turn), sin: Math.sin(turn), flip,
+          cover: sprite.cover, N: sprite.N, shade: shade * clamp((now - sprite.born) / 1500),
+        });
+      };
+      scene.clouds.forEach((c) => {
+        if (c.haze) return;
+        const p = project(c.r, c.a, c.y, t);
+        if (!p) return;
+        add(scene.sprites[c.role][c.pick], p, c.size, c.flip, c.shade * clamp((focal / p[2] - 1.15) / 0.45));
+      });
+      scene.novas.forEach((n) => {
+        const p = project(n.r, n.a, n.y, t);
+        if (p) add(scene.sprites.nova[n.pick], p, n.size, n.flip, n.alpha);
+      });
+      const dim = (r, a, y) => {
+        const p = project(r, a, y, t);
+        if (!p) return 1;
+        let through = 1;
+        for (const o of covers) {
+          if (o.depth <= p[2]) continue;
+          const dx = p[0] - o.x; const dy = p[1] - o.y;
+          if (dx > o.reach || dx < -o.reach || dy > o.reach || dy < -o.reach) continue;
+          const u = o.cos * dx + o.sin * dy;
+          const v = o.flip * (o.cos * dy - o.sin * dx);
+          const i = Math.floor((u / o.s + 0.5) * o.N); const j = Math.floor((v / o.s + 0.5) * o.N);
+          if (i < 0 || j < 0 || i >= o.N || j >= o.N) continue;
+          through *= 1 - o.shade * o.cover[j * o.N + i];
+        }
+        return through;
+      };
+      scene.stars.forEach((s) => { s.through = dim(s.r, s.a, s.y); });
+      scene.births.forEach((b) => { b.through = dim(b.r, b.a, b.y); });
+      scene.constellations.forEach((c) => (c.mids || []).forEach((m) => { m.through = dim(m.r, m.a, m.y); }));
+    };
+    const seen = (o) => {
+      if (o.seen === undefined) o.seen = o.through ?? 1;
+      o.seen += ((o.through ?? 1) - o.seen) * 0.25;
+      return o.seen;
+    };
+
+    // The opening. The singularity holds until the clouds are built (or for at most HOLD_MAX_MS),
+    // collapses to a point, and the galaxy bursts out of it. With reduced motion the galaxy fades in.
+    const still = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    const collapseMs = still ? 0 : COLLAPSE_MS; const burstMs = still ? 1000 : BURST_MS;
+    const galaxy = [gas, field, near];
+    let loadedAt = null; let collapseAt = null; let opened = false;
+    Promise.race([scene.ready, new Promise((resolve) => { setTimeout(resolve, HOLD_MAX_MS); })])
+      .then(() => { loadedAt = performance.now(); });
+    const birthRgb = rgb(settings.colors.star_birth);
+    const hot = mix(birthRgb, [255, 248, 230], 0.6);
+    const motes = Array.from({ length: 48 }, (_, i) => ({
+      phase: (i * 0.618) % 1, angle: i * 2.39996, rate: 0.22 + ((i * 37) % 11) / 40,
+    }));
+    const ease = (x) => 1 - (1 - x) ** 3;
+
+    // A black hole: a glow, a tilted disc of gas turning round it, specks falling in, the dark core
+    // and its bright ring. As it collapses (c from 0 to 1) it shrinks to a point and brightens.
+    const drawSingularity = (t, c, cx, cy) => {
+      const base = Math.min(width, height) * 0.035;
+      const R = base * (1 - 0.97 * c ** 3);
+      const spin = 1 + 8 * c * c;
+      const [r, g, b] = birthRgb;
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 1;
+      const G = base * 7 * (1 + 0.1 * Math.sin(t * 2.4)) * (1 - 0.6 * c * c);
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, G);
+      grad.addColorStop(0, `rgba(${hot[0]},${hot[1]},${hot[2]},${0.55 + 0.45 * c})`);
+      grad.addColorStop(0.18, `rgba(${r},${g},${b},${0.4 + 0.4 * c})`);
+      grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(cx - G, cy - G, G * 2, G * 2);
+      const disc = () => {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.scale(1, 0.3);
+        for (let i = 0; i < 5; i++) {
+          const rr = R * (1.5 + i * 0.55);
+          const turn = t * (2.2 / (1 + i * 0.5)) * spin + i * 1.3;
+          ctx.lineWidth = Math.max(0.5, R * (0.32 - i * 0.05));
+          ctx.strokeStyle = `rgba(${hot[0]},${hot[1]},${hot[2]},${0.55 - i * 0.08})`;
+          ctx.beginPath(); ctx.arc(0, 0, rr, turn, turn + 2.4); ctx.stroke();
+          ctx.beginPath(); ctx.arc(0, 0, rr, turn + Math.PI, turn + Math.PI + 1.2); ctx.stroke();
+        }
+        ctx.fillStyle = `rgb(${hot[0]},${hot[1]},${hot[2]})`;
+        motes.forEach((m) => {
+          const f = (m.phase + t * m.rate * spin) % 1;
+          const rr = R * (1.2 + 5 * (1 - f));
+          const a = m.angle + t * spin * 3 * (R / rr);
+          ctx.globalAlpha = 4 * f * (1 - f) * 0.8;
+          ctx.fillRect(Math.cos(a) * rr - 1, Math.sin(a) * rr - 3, 2, 6);
+        });
+        ctx.globalAlpha = 1;
+        ctx.restore();
+      };
+      disc();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = '#000';
+      ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
+      ctx.globalCompositeOperation = 'lighter';
+      // The near half of the disc passes in front of the core.
+      ctx.save();
+      ctx.beginPath(); ctx.rect(cx - G, cy, G * 2, G); ctx.clip();
+      disc();
+      ctx.restore();
+      ctx.strokeStyle = `rgba(${hot[0]},${hot[1]},${hot[2]},0.9)`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(cx, cy, R * 1.06, 0, Math.PI * 2); ctx.stroke();
+    };
+
+    // The flash and the shock front as the galaxy bursts out (b from 0 to 1).
+    const drawBurst = (b, cx, cy) => {
+      const e = ease(b);
+      const [r, g, bl] = birthRgb;
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 1;
+      const F = Math.min(width, height) * (0.04 + 0.7 * e);
+      const flash = ctx.createRadialGradient(cx, cy, 0, cx, cy, F);
+      flash.addColorStop(0, `rgba(255,252,245,${(1 - b) ** 2})`);
+      flash.addColorStop(0.3, `rgba(${r},${g},${bl},${0.6 * (1 - b) ** 2})`);
+      flash.addColorStop(1, `rgba(${r},${g},${bl},0)`);
+      ctx.fillStyle = flash;
+      ctx.fillRect(cx - F, cy - F, F * 2, F * 2);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(1, Math.sin(TILT));
+      ctx.lineWidth = 2 + 10 * (1 - b);
+      ctx.strokeStyle = `rgba(${hot[0]},${hot[1]},${hot[2]},${0.5 * (1 - b)})`;
+      ctx.beginPath(); ctx.arc(0, 0, Math.max(width, height) * 0.9 * e, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    };
+
+    // Places the galaxy's canvases for the burst: shrunk to k round the core, at the given opacity,
+    // and seen through a soft disc of the given radius, so the burst has no straight edges.
+    let fadeShown = ''; let placed = '';
+    const placeGalaxy = (k, alpha, core, reveal) => {
+      const level = clamp((frame - fadeFrom) / (NEBULA_EVERY - 1));
+      const shown = String(Math.round(alpha * level * 1000) / 1000);
+      if (shown !== fadeShown) { fade.style.opacity = shown; fadeShown = shown; }
+      const key = k < 1 || alpha < 1 ? `${k}|${alpha}|${core[0]}|${core[1]}` : 'open';
+      if (key === placed) return;
+      placed = key;
+      const transform = k < 1 ? `scale(${k})` : '';
+      const origin = k < 1 ? `${core[0]}px ${core[1]}px` : '';
+      const mask = reveal ? `radial-gradient(circle at ${core[0]}px ${core[1]}px, #000 ${reveal * 0.55}px, transparent ${reveal}px)` : '';
+      galaxy.concat(fade).forEach((el) => {
+        el.style.transform = transform;
+        el.style.transformOrigin = origin;
+        el.style.webkitMaskImage = mask;
+        el.style.maskImage = mask;
+        if (el !== fade) el.style.opacity = alpha < 1 ? String(alpha) : '';
+      });
+    };
+    galaxy.concat(fade).forEach((el) => { el.style.opacity = '0'; });
+
+    const rgba = (hex, a) => { const [r, g, b] = rgb(hex); return `rgba(${r},${g},${b},${a})`; };
+    // The middle of each constellation line, so a line passing behind a cloud dims there too.
+    const middle = (a, b) => {
+      const x = (a.r * Math.cos(a.a) + b.r * Math.cos(b.a)) / 2;
+      const z = (a.r * Math.sin(a.a) + b.r * Math.sin(b.a)) / 2;
+      return { r: Math.hypot(x, z), a: Math.atan2(z, x), y: (a.y + b.y) / 2 };
+    };
+    scene.constellations.forEach((c) => {
+      if (!c.mids) c.mids = c.edges.map(([i, j]) => middle(scene.stars[i], scene.stars[j]));
+    });
+
     const draw = (now) => {
       const t = (now - begun) / 1000;
-      if (frame % NEAR_EVERY === 3) drawNear(t);
-      drawNebula(t, frame % NEBULA_EVERY);
-      sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
-      frame++;
+      const core = project(0, 0, 0, t);
+      if (collapseAt === null && loadedAt !== null) collapseAt = Math.max(loadedAt, begun + HOLD_MIN_MS);
+      const since = collapseAt === null ? -1 : now - collapseAt;
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, view.width, view.height);
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+      // Waiting and collapsing: only the singularity, while the clouds are built.
+      if (since < collapseMs) {
+        if (!still) drawSingularity(t, since < 0 ? 0 : since / collapseMs, core[0], core[1]);
+        ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+        return;
+      }
+      if (!opened) {
+        // Everything built so far shows at once, with no clouds still fading in.
+        opened = true;
+        ['old', 'young', 'forming', 'dust', 'nova'].forEach((role) => scene.sprites[role].forEach((s) => {
+          if (s) s.born = -Infinity;
+        }));
+        redrawAll();
+      }
+      const b = clamp((since - collapseMs) / burstMs);
+      // The galaxy grows to full size in the first half of the burst; the soft disc it is seen through
+      // goes on widening to the corners, so the shrunken canvases' edges never show.
+      const k = still ? 1 : 0.05 + 0.95 * ease(Math.min(1, b * 2));
+      const corner = Math.hypot(Math.max(core[0], width - core[0]), Math.max(core[1], height - core[1]));
+      const bright = still ? b : clamp(b * 2.5);
+      const edge = Math.min(core[0], width - core[0], core[1], height - core[1]);
+      const later = clamp(b * 2 - 1);
+      const reveal = b < 0.5 ? edge * (0.1 + 0.9 * ease(b * 2)) : edge + (corner * 1.9 - edge) * later * later * (3 - 2 * later);
+      placeGalaxy(k, bright, core, still || b >= 1 ? 0 : reveal);
+
+      if (frame % NEAR_EVERY === 3) drawNear(t);
+      if (frame % NEAR_EVERY === 0) occlude(t);
+      drawNebula(t, frame % NEBULA_EVERY);
+      sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
+      frame++;
+
+      // During the burst the stars, too, spread out from the core.
+      const R = ratio * k;
+      const ox = ratio * core[0] * (1 - k); const oy = ratio * core[1] * (1 - k);
+      ctx.setTransform(R, 0, 0, R, ox, oy);
       ctx.globalCompositeOperation = 'lighter';
 
       // Star-birth regions: a steady glow; with Star Birth on, each also flares up now and then.
-      scene.births.forEach((b) => {
-        const p = project(b.r, b.a, b.y, t);
+      scene.births.forEach((bi) => {
+        const p = project(bi.r, bi.a, bi.y, t);
+        const behind = seen(bi);
         if (!p) return;
         let flare = 0;
         if (settings.star_birth) {
-          const phase = (t + b.offset) % b.period;
+          const phase = (t + bi.offset) % bi.period;
           if (phase < 1.5) flare = phase / 1.5;
           else if (phase < 10) flare = Math.exp(-(phase - 1.5) / 2);
         }
-        const s = b.size * p[2] * (1 + flare * 1.5);
-        ctx.globalAlpha = Math.min(1, 0.3 + flare * 0.7);
+        const s = bi.size * p[2] * (1 + flare * 1.5);
+        ctx.globalAlpha = Math.min(1, 0.3 + flare * 0.7) * behind * bright;
         ctx.drawImage(scene.sprites.birth, p[0] - s / 2, p[1] - s / 2, s, s);
       });
 
+      // Each star is dimmed by the clouds in front of it.
       scene.stars.forEach((s) => {
         const p = project(s.r, s.a, s.y, t);
+        const behind = seen(s);
         s.shown = Boolean(p);
         if (!p) return;
         [s.sx, s.sy, s.scale] = p;
         const size = s.size * Math.max(2, Math.min(7, p[2] / 140));
-        ctx.globalAlpha = 0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate);
+        ctx.globalAlpha = (0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate)) * behind * bright;
         ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
         if (s.spike) {
           const turned = s.a + (TURN / (0.3 + s.r)) * t;
           const swell = 0.5 + 0.5 * Math.sin(2 * turned + s.twinkle);
           const reach = size * (4 + 3 * swell);
           const [across, up] = scene.sprites.spikes[s.type];
-          const cos = Math.cos(turned) * ratio; const sin = Math.sin(turned) * ratio;
+          const cos = Math.cos(turned) * R; const sin = Math.sin(turned) * R;
           ctx.globalAlpha *= 0.25 + 0.25 * swell;
-          ctx.setTransform(cos, sin, -sin, cos, s.sx * ratio, s.sy * ratio);
+          ctx.setTransform(cos, sin, -sin, cos, s.sx * R + ox, s.sy * R + oy);
           ctx.drawImage(across, -reach / 2, -1.5, reach, 3);
           ctx.drawImage(up, -1.5, -reach / 2, 3, reach);
-          ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+          ctx.setTransform(R, 0, 0, R, ox, oy);
         }
       });
 
       // The constellation nearest the pointer fades in: its connecting lines and a glow on its stars.
-      const active = now - pointer.at < POINTER_IDLE_MS;
+      const active = b >= 1 && now - pointer.at < POINTER_IDLE_MS;
       let nearest = null; let nearestGap = HIGHLIGHT_PX;
       if (active) {
         scene.constellations.forEach((c) => {
@@ -928,27 +1170,33 @@
       scene.constellations.forEach((c) => {
         c.level += ((c === nearest ? 1 : 0) - c.level) * 0.08;
         if (c.level < 0.01) return;
-        c.edges.forEach(([i, j]) => {
-          const a = scene.stars[i]; const b = scene.stars[j];
-          if (!a.shown || !b.shown) return;
-          const line = ctx.createLinearGradient(a.sx, a.sy, b.sx, b.sy);
-          line.addColorStop(0, SPECTRAL[a.type][0]);
-          line.addColorStop(1, SPECTRAL[b.type][0]);
+        c.edges.forEach(([i, j], e) => {
+          const a = scene.stars[i]; const bs = scene.stars[j];
+          if (!a.shown || !bs.shown) return;
+          const mid = c.mids[e];
+          const midSeen = seen(mid);
+          const line = ctx.createLinearGradient(a.sx, a.sy, bs.sx, bs.sy);
+          line.addColorStop(0, rgba(SPECTRAL[a.type][0], a.seen));
+          line.addColorStop(0.5, rgba(SPECTRAL[a.type][0], midSeen));
+          line.addColorStop(1, rgba(SPECTRAL[bs.type][0], bs.seen));
           ctx.globalAlpha = c.level * 0.45;
           ctx.strokeStyle = line;
           ctx.beginPath();
           ctx.moveTo(a.sx, a.sy);
-          ctx.lineTo(b.sx, b.sy);
+          ctx.lineTo(bs.sx, bs.sy);
           ctx.stroke();
         });
         c.members.forEach((i) => {
           const s = scene.stars[i];
           if (!s.shown) return;
           const size = s.size * Math.max(2, Math.min(7, s.scale / 140)) * 3;
-          ctx.globalAlpha = c.level * 0.6;
+          ctx.globalAlpha = c.level * 0.6 * s.seen;
           ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
         });
       });
+
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      if (!still && b < 1) drawBurst(b, core[0], core[1]);
       ctx.globalAlpha = 1;
     };
 
