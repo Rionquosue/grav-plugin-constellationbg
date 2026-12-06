@@ -1,4 +1,5 @@
-# Unreleased
+# v0.1.3
+## 12/06/2026
 
 1. [](#new)
     * WebGL2 renderer: the whole galaxy on one surface, the gas redrawn in full every frame at full resolution from clouds built at twice the resolution, so it moves smoothly and looks crisper. Used where the browser runs WebGL on a graphics card; the canvas renderer everywhere else
