@@ -1,5 +1,5 @@
-/* The cosmic background: the gas on a black sky (two canvases, each redraw fading in over the last),
-   the still distant stars over it, the birth clouds, and the moving stars on top. */
+/* The cosmic background: the gas on a black sky (three canvases taking turns, each redraw fading in
+   over the last), the still distant stars over it, the birth clouds, and the moving stars on top. */
 .constellationbg {
   background: #000;
 }

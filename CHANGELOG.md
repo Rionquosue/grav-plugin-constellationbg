@@ -1,3 +1,10 @@
+# Unreleased
+
+1. [](#bugfix)
+    * The gas no longer ticks about once a second: each redraw used to flash in for one frame before fading in, and the hand-over between redraws held or jumped for a frame
+    * The birth clouds glide at the full frame rate instead of stepping a few times a second, and cost less to draw
+    * A background in a hidden element (such as a closed Wingspread product view) no longer throws errors; it is drawn once it is shown
+
 # v0.1.0
 ## 12/05/2026
 

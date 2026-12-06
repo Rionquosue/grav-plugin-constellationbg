@@ -843,13 +843,36 @@
       scene.ready = growClouds(scene.sprites);
     }
     const ctx = view.getContext('2d');
-    // Each gas redraw fades in over the last on a second canvas, so the clouds glide rather than step.
-    const fade = document.createElement('canvas');
-    fade.className = 'constellation-gas constellation-gas-next';
-    gas.after(fade);
-    const gctx = gas.getContext('2d');
-    const fadeCtx = fade.getContext('2d');
-    let fadeFrom = -Infinity;
+    // Each gas redraw fades in over the last, so the clouds glide rather than step. Three gas canvases
+    // take turns: the upper one fades in over the lower one by its CSS opacity, which the browser blends
+    // more finely than a canvas can, and the spare one, hidden, takes the next redraw whenever it is
+    // ready. Once the upper one is fully in, the three swap roles by CSS alone, so no frame ever shows a
+    // canvas being written or the swap half done, and the gas moves the same amount every frame.
+    const gasBox = document.createElement('div');
+    gasBox.style.cssText = 'position:absolute;inset:0;isolation:isolate';
+    gas.before(gasBox);
+    const extra = () => { const c = document.createElement('canvas'); c.className = gas.className; return c; };
+    const gctx2 = (c) => c.getContext('2d');
+    let lower = gas; let upper = extra(); let spare = extra();
+    gasBox.append(lower, upper, spare);
+    const gasCanvases = [lower, upper, spare];
+    let fadeFrom = -Infinity;   // the frame the upper canvas began to fade in
+    let spareFrom = null;       // the frame the spare canvas was given the next redraw
+    const opacity = new Map();
+    const setOpacity = (el, value) => {
+      const shown = value >= 1 ? '' : String(Math.round(value * 10000) / 10000);
+      if (opacity.get(el) !== shown) { el.style.opacity = shown; opacity.set(el, shown); }
+    };
+    const stack = () => {
+      lower.style.zIndex = '0'; upper.style.zIndex = '1'; spare.style.zIndex = '-1';
+      setOpacity(lower, 1); setOpacity(spare, 0);
+    };
+    stack();
+    const swapGas = () => {
+      [lower, upper, spare] = [upper, spare, lower];
+      stack();
+      fadeFrom = frame; spareFrom = null;
+    };
     const nebula = canvas(1, 1);
     const nctx = nebula.getContext('2d');
     // The gas, copied to the gas canvas's size, then sharpened, in a worker where the page allows
@@ -884,7 +907,6 @@
       if (end === soft.height) { ready = soft; soft = null; }
     };
     const fctx = field.getContext('2d');
-    const cctx = near.getContext('2d');
     const glow = rgb(settings.colors.glow);
 
     let width = 0; let height = 0; let ratio = 1; let focal = 1;
@@ -902,8 +924,9 @@
       view.height = Math.max(1, Math.round(height * ratio));
       nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
       nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
-      big.width = gas.width = fade.width = Math.max(1, Math.round(view.width * GAS_SCALE));
-      big.height = gas.height = fade.height = Math.max(1, Math.round(view.height * GAS_SCALE));
+      const gw = Math.max(1, Math.round(view.width * GAS_SCALE)); const gh = Math.max(1, Math.round(view.height * GAS_SCALE));
+      big.width = gw; big.height = gh;
+      gasCanvases.forEach((c) => { c.width = gw; c.height = gh; });
       soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
       field.width = near.width = view.width; field.height = near.height = view.height;
@@ -923,9 +946,9 @@
       if (width < 1 || height < 1) return;
       const t = (performance.now() - begun) / 1000;
       for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
-      gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
-      fadeCtx.drawImage(nebula, 0, 0, fade.width, fade.height);
-      fadeFrom = -Infinity;
+      [lower, upper].forEach((c) => gctx2(c).drawImage(nebula, 0, 0, c.width, c.height));
+      fadeFrom = -Infinity; spareFrom = null; ready = null;
+      setOpacity(upper, (NEBULA_EVERY - 0.5) / NEBULA_EVERY);
       drawNear(t);
       frame = 0;
     };
@@ -983,13 +1006,7 @@
       if (part > 0) {
         drawClouds(from, to, k);
         if (part === NEBULA_EVERY - 1 && !direct) {
-          // Show the last redraw, now sharpened, and start sharpening this one.
-          if (ready && ready.width === gas.width && ready.height === gas.height) {
-            gctx.drawImage(fade, 0, 0);
-            fadeCtx.putImageData(ready, 0, 0);
-            fadeFrom = frame;
-          }
-          ready = null;
+          // This redraw is done: sharpen it (it goes to the spare canvas once it is ready).
           sharpenGas();
         }
         return;
@@ -1058,15 +1075,47 @@
 
     // Birth clouds, at full resolution so their fronts stay sharp, on their own canvas. They move by
     // less than a pixel in the time the gas takes to redraw, so they are redrawn only as often.
+    // The birth clouds are elements of their own over the near canvas, each holding its sprite drawn
+    // once, moved every frame by a CSS transform alone. Nothing is repainted to move them, so they glide
+    // at the full frame rate for next to nothing.
+    const novaBox = document.createElement('div');
+    novaBox.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none';
+    near.after(novaBox);
+    const novaShown = new Map();
     const drawNear = (t) => {
-      cctx.setTransform(1, 0, 0, 1, 0, 0);
-      cctx.clearRect(0, 0, near.width, near.height);
       const core = project(0, 0, 0, t);
       scene.novas.forEach((n) => {
-        const p = project(n.r, n.a, n.y, t);
         const sprite = scene.sprites.nova[n.pick];
-        if (!p || !sprite || !reaches(p, n.size * p[2] * 2)) return;
-        drawVolume(cctx, sprite, p[0] * ratio, p[1] * ratio, n.size * p[2] * 2 * ratio, n.flip, n.alpha, n.alpha, ratio, core);
+        const p = sprite ? project(n.r, n.a, n.y, t) : null;
+        let shown = novaShown.get(n);
+        const s = p ? n.size * p[2] * 2 : 0;
+        if (!p || !reaches(p, s)) {
+          if (shown && shown.visible) { shown.el.style.visibility = 'hidden'; shown.visible = false; }
+          return;
+        }
+        if (!shown || shown.sprite !== sprite) {
+          // The sprite as drawVolume lays it down: what it absorbs, then the light it gives off added.
+          const S = sprite.absorb.width;
+          const el = canvas(S, S);
+          const g = el.getContext('2d');
+          g.drawImage(sprite.absorb, 0, 0);
+          g.globalCompositeOperation = 'lighter';
+          g.drawImage(sprite.emit, 0, 0);
+          el.style.cssText = `position:absolute;left:0;top:0;width:${S}px;height:${S}px;transform-origin:0 0;will-change:transform,opacity`;
+          if (shown) shown.el.replaceWith(el); else novaBox.append(el);
+          shown = { el, sprite, S, visible: true, opacity: '' };
+          novaShown.set(n, shown);
+        }
+        // Turned to face the core, flipped and scaled about its centre, which sits on the projected point.
+        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
+        const k = s / shown.S; const cos = Math.cos(turn) * k; const sin = Math.sin(turn) * k;
+        const a = cos; const b = sin; const c = -sin * n.flip; const d = cos * n.flip;
+        const half = shown.S / 2;
+        shown.el.style.transform = `matrix(${a},${b},${c},${d},${p[0] - (a + c) * half},${p[1] - (b + d) * half})`;
+        // A birth cloud whose sprite has just been built fades in.
+        const opacity = String(Math.round(n.alpha * clamp((performance.now() - sprite.born) / 1500) * 1000) / 1000);
+        if (opacity !== shown.opacity) { shown.el.style.opacity = opacity; shown.opacity = opacity; }
+        if (!shown.visible) { shown.el.style.visibility = ''; shown.visible = true; }
       });
     };
 
@@ -1145,7 +1194,7 @@
     // collapses to a point, and the galaxy bursts out of it. With reduced motion the galaxy fades in.
     const still = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const collapseMs = still ? 0 : COLLAPSE_MS; const burstMs = still ? 1000 : BURST_MS;
-    const galaxy = [gas, field, near];
+    const galaxy = [gasBox, field, near, novaBox];
     let loadedAt = null; let collapseAt = null; let opened = false;
     Promise.race([scene.ready, new Promise((resolve) => { setTimeout(resolve, HOLD_MAX_MS); })])
       .then(() => { loadedAt = performance.now(); });
@@ -1287,12 +1336,7 @@
       galaxyShown = value;
       galaxy.forEach((el) => { el.style.opacity = value; });
     };
-    let fadeShown = '';
-    const showFade = (value) => {
-      const shown = String(Math.round(value * 1000) / 1000);
-      if (shown !== fadeShown) { fade.style.opacity = shown; fadeShown = shown; }
-    };
-    galaxy.concat(fade).forEach((el) => { el.style.opacity = '0'; });
+    galaxy.forEach((el) => { el.style.opacity = '0'; });
 
     const rgba = (hex, a) => { const [r, g, b] = rgb(hex); return `rgba(${r},${g},${b},${a})`; };
     // The middle of each constellation line, so a line passing behind a cloud dims there too.
@@ -1346,9 +1390,9 @@
         // The clouds are on their way out: the whole gas is drawn every frame, unsharpened.
         burst = b;
         showGalaxy(1);
-        showFade(0);
         for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part, true);
-        gctx.drawImage(nebula, 0, 0, gas.width, gas.height);
+        gctx2(lower).drawImage(nebula, 0, 0, lower.width, lower.height);
+        setOpacity(upper, 0);
         drawNear(t);
         if (frame % NEAR_EVERY === 0) occlude(t);
         frame++;
@@ -1361,10 +1405,24 @@
           nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
           redrawAll();
         }
-        showFade(clamp((frame - fadeFrom) / (NEBULA_EVERY - 1)));
-        if (frame % NEAR_EVERY === 3) drawNear(t);
+        drawNear(t);
         if (frame % NEAR_EVERY === 0) occlude(t);
         drawNebula(t, frame % NEBULA_EVERY);
+        // A sharpened redraw goes to the hidden spare canvas. Once the upper canvas is fully in and the
+        // spare was written on an earlier frame, they swap; the new upper one gains 1/24 a frame.
+        // Without a redraw ready in time, the upper one simply stays (almost) fully in.
+        if (ready && spareFrom === null && ready.width === spare.width && ready.height === spare.height) {
+          gctx2(spare).putImageData(ready, 0, 0);
+          spareFrom = frame; ready = null;
+        }
+        // The first swap after a reset waits half a cycle past the write, so later redraws, which come
+        // about as late in each cycle, arrive with that much to spare before their swap.
+        const due = fadeFrom === -Infinity ? spareFrom !== null && frame - spareFrom >= NEBULA_EVERY / 2
+          : frame - fadeFrom >= NEBULA_EVERY && spareFrom !== null && spareFrom < frame;
+        if (due) swapGas();
+        // Half steps (0.5/24 to 23.5/24): at exactly 1 the browser composites the canvas another way,
+        // which comes out a touch different, so that frame would flicker. Every frame is blended alike.
+        setOpacity(upper, Math.min(frame - fadeFrom + 0.5, NEBULA_EVERY - 0.5) / NEBULA_EVERY);
         sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
         frame++;
       }
