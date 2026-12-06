@@ -1198,6 +1198,15 @@ void main() { o = uColor; }`;
     let size = { w: 1, h: 1, scale: NEBULA_SCALE };
     let fieldSource = null;
     let fieldDirty = false;
+    const uploadField = () => {
+      if (!fieldDirty || !fieldSource) return;
+      gl.bindTexture(gl.TEXTURE_2D, res.field);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, fieldSource);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      fieldDirty = false;
+    };
     const fit = () => {
       if (!res) return;
       el.width = size.w; el.height = size.h;
@@ -1222,6 +1231,20 @@ void main() { o = uColor; }`;
       scale(scale) { if (scale !== size.scale) { size = { ...size, scale }; fit(); } },
       // The still distant stars, from their canvas.
       field(source) { fieldSource = source; fieldDirty = true; },
+      // Packs and uploads a cloud ahead of its first draw (layer < 0: a birth cloud). True if it did.
+      prepare(sprite, layer) {
+        if (!res) return false;
+        if (layer >= 0) { if (res.layers.has(sprite)) return false; layerOf(sprite, layer); return true; }
+        if (sprite.glNova && res.textures.has(sprite.glNova)) return false;
+        texture(novaPixels(sprite));
+        return true;
+      },
+      // The uploads so far finished: the distant stars, and the texture array's smaller sizes.
+      flush() {
+        if (!res) return;
+        uploadField();
+        if (res.mips) { gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); res.mips = false; }
+      },
       cloud(sprite, layer, x, y, ax, ay, bx, by, alpha, shade) {
         if (!res) return;
         const at = layerOf(sprite, layer);
@@ -1243,14 +1266,7 @@ void main() { o = uColor; }`;
       render(w, h, core, glow, sharpen, galaxy) {
         const lists = [gasList, ...frame.novas.map.values(), ...frame.sprites.map.values(), lineList];
         if (!res) { lists.forEach((l) => { l.n = 0; }); return; }
-        if (fieldDirty && fieldSource) {
-          gl.bindTexture(gl.TEXTURE_2D, res.field);
-          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, fieldSource);
-          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-          fieldDirty = false;
-        }
+        uploadField();
         if (res.mips) { gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); res.mips = false; }
         // Every instance of the frame in one upload; each group remembers where it starts.
         const total = lists.reduce((n, l) => n + l.n, 0);
@@ -1991,8 +2007,30 @@ void main() { o = uColor; }`;
       });
     };
 
+    // WebGL: clouds are packed and uploaded as they arrive, a few milliseconds a frame, so the first
+    // frame that draws them has nothing left to prepare. Mostly this happens while the singularity holds.
+    const GL_ROLES = ['diffusing', 'dust', 'young', 'old', 'forming', 'nova'];
+    // The texture array's smaller sizes are made once, when every cloud is in (making them for the whole
+    // array on each arrival would queue up a dozen passes on the GPU).
+    let preparedAll = false;
+    const prepareGL = (budget) => {
+      if (preparedAll) return;
+      const until = performance.now() + budget;
+      let missing = false;
+      for (const role of GL_ROLES) {
+        const list = scene.sprites[role];
+        for (let i = 0; i < list.length; i++) {
+          if (!list[i]) { missing = true; continue; }
+          if (performance.now() > until) return;
+          gpu.prepare(list[i], role === 'nova' ? -1 : layerBase[role] + i);
+        }
+      }
+      if (!missing) { gpu.flush(); preparedAll = true; }
+    };
+
     const draw = (now) => {
       const t = (now - begun) / 1000;
+      if (gpu) prepareGL(4);
       const core = project(0, 0, 0, t);
       if (collapseAt === null && loadedAt !== null) collapseAt = Math.max(loadedAt, begun + HOLD_MIN_MS);
       const since = collapseAt === null ? -1 : now - collapseAt;
