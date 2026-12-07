@@ -1,3 +1,9 @@
+# v0.1.5
+## 12/06/2026
+
+1. [](#bugfix)
+    * Keep full-screen fixed mobile backgrounds at a stable size while the browser toolbar moves. Skip duplicate canvas resizes and redraw real size changes in the same animation frame.
+
 # v0.1.4
 ## 12/06/2026
 
