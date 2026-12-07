@@ -1,9 +1,11 @@
-# Manually run: zips the repository into a release asset.
+# One-time release trigger. Packages the tested 0.1.6 source commit.
 # The version comes from blueprints.yaml (Grav reads it from there).
 name: Release
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [codex/release-v0.1.6]
+    paths: ['.github/workflows/release.yml']
 
 permissions:
   contents: write
@@ -13,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 331fdd61ff97142e4602973f3abb592939ccb0d3
 
       - name: Read version from blueprints.yaml
         id: version
@@ -42,4 +46,4 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           gh release create "v${VERSION}" "dist/grav-plugin-constellationbg-v${VERSION}.zip" \
-            --target "${{ github.sha }}" --title "v${VERSION}" --generate-notes
+            --target "331fdd61ff97142e4602973f3abb592939ccb0d3" --title "v${VERSION}" --generate-notes
