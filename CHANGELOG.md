@@ -1,3 +1,9 @@
+# v0.1.6
+## 12/06/2026
+
+1. [](#bugfix)
+    * Keep the full-screen mobile background at a fixed pixel size while browser controls show or hide. Recalculate the size when the screen rotates or the viewport width changes.
+
 # v0.1.5
 ## 12/06/2026
 
