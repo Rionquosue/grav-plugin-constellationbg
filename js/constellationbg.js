@@ -9,6 +9,7 @@
   const usesMarker = (image) => typeof image === 'string' && image.includes(config.marker);
   const sides = ['top', 'right', 'bottom', 'left'];
   const mobile = window.matchMedia('(max-width: 959px)');
+  const viewportSizes = new WeakMap();
 
   // A full-screen fixed body background uses the large viewport so the mobile toolbar cannot
   // resize it. Other pseudo-elements keep the geometry of their own background.
@@ -16,6 +17,20 @@
     && parseFloat(style.top) === 0 && parseFloat(style.left) === 0
     && parseFloat(style.width) >= document.documentElement.clientWidth - 1
     && parseFloat(style.height) >= (window.visualViewport?.height ?? window.innerHeight) - 1;
+
+  // Measure the large viewport in CSS pixels once. Height-only viewport changes from browser
+  // controls must not resize the live canvas. A width or device orientation change can remeasure it.
+  const pinViewport = (el) => {
+    const key = `${document.documentElement.clientWidth}:${screen.orientation?.angle ?? ''}`;
+    if (viewportSizes.get(el) === key) return;
+    el.style.removeProperty('width');
+    el.style.removeProperty('height');
+    const { width, height } = el.getBoundingClientRect();
+    if (width < 1 || height < 1) return;
+    el.style.width = `${width}px`;
+    el.style.height = `${height}px`;
+    viewportSizes.set(el, key);
+  };
 
   const layer = () => {
     const el = document.createElement('div');
@@ -56,6 +71,7 @@
       host.classList.add('constellationbg-host--after');
       host.append(el);
     }
+    if (el.classList.contains('constellationbg--viewport')) pinViewport(el);
     return el;
   };
 
@@ -119,6 +135,13 @@
   };
 
   scan();
+  const resizeViewports = () => {
+    mounted.forEach(({ el }) => {
+      if (el.classList.contains('constellationbg--viewport')) pinViewport(el);
+    });
+  };
+  window.addEventListener('resize', resizeViewports, { passive: true });
+  screen.orientation?.addEventListener('change', resizeViewports);
   // A site that swaps pages in place dispatches this on the document after each swap.
   document.addEventListener('constellationbg:scan', scan);
 })();
