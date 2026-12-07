@@ -8,19 +8,29 @@
 
   const usesMarker = (image) => typeof image === 'string' && image.includes(config.marker);
   const sides = ['top', 'right', 'bottom', 'left'];
-  const mobile = window.matchMedia('(max-width: 959px)');
+  const touchViewport = window.matchMedia('(pointer: coarse)');
   const viewportSizes = new WeakMap();
 
-  // A full-screen fixed body background uses the large viewport so the mobile toolbar cannot
-  // resize it. Other pseudo-elements keep the geometry of their own background.
-  const fillsViewport = (host, style) => host === document.body && style.position === 'fixed'
-    && parseFloat(style.top) === 0 && parseFloat(style.left) === 0
-    && parseFloat(style.width) >= document.documentElement.clientWidth - 1
-    && parseFloat(style.height) >= (window.visualViewport?.height ?? window.innerHeight) - 1;
+  // Recognize fullscreen backgrounds in layout CSS pixels, including wide phone layouts.
+  // Pinching changes the visual viewport without changing the background's layout.
+  const fillsViewport = (host, style) => {
+    if (host !== document.body || style.position !== 'fixed'
+      || parseFloat(style.top) !== 0 || parseFloat(style.left) !== 0) return false;
+    const root = document.documentElement;
+    return parseFloat(style.width) >= root.clientWidth - 1
+      && parseFloat(style.height) >= Math.min(root.clientHeight, window.innerHeight) - 1;
+  };
 
   // Measure the large viewport in CSS pixels once. Height-only viewport changes from browser
   // controls must not resize the live canvas. A width or device orientation change can remeasure it.
   const pinViewport = (el) => {
+    if (!touchViewport.matches) {
+      if (viewportSizes.delete(el)) {
+        el.style.removeProperty('width');
+        el.style.removeProperty('height');
+      }
+      return;
+    }
     const key = `${document.documentElement.clientWidth}:${screen.orientation?.angle ?? ''}`;
     if (viewportSizes.get(el) === key) return;
     el.style.removeProperty('width');
@@ -55,7 +65,7 @@
     const el = layer();
     el.style.position = cs.position === 'static' ? 'absolute' : cs.position;
     el.style.zIndex = cs.zIndex;
-    if (fillsViewport(host, cs) && mobile.matches) {
+    if (fillsViewport(host, cs)) {
       el.classList.add('constellationbg--viewport');
     } else {
       sides.forEach((side) => { el.style[side] = cs[side]; });
@@ -141,6 +151,7 @@
     });
   };
   window.addEventListener('resize', resizeViewports, { passive: true });
+  touchViewport.addEventListener('change', resizeViewports);
   screen.orientation?.addEventListener('change', resizeViewports);
   // A site that swaps pages in place dispatches this on the document after each swap.
   document.addEventListener('constellationbg:scan', scan);

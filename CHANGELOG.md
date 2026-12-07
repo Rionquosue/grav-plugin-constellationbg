@@ -1,3 +1,9 @@
+# v0.1.7
+## 12/06/2026
+
+1. [](#bugfix)
+    * Keep the full-screen galaxy and its camera framing stable when phone toolbars move in wide layouts, including desktop-site mode. Desktop windows still respond to changes in height.
+
 # v0.1.6
 ## 12/06/2026
 
