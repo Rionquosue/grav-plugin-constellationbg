@@ -4,6 +4,12 @@
   pointer-events: none;
 }
 
+.constellationbg--viewport {
+  inset: 0 0 auto;
+  height: 100vh;
+  height: 100lvh;
+}
+
 /* The element's own background: the layer sits behind the element's content. */
 .constellationbg-host {
   isolation: isolate;

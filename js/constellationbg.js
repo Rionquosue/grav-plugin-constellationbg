@@ -8,6 +8,14 @@
 
   const usesMarker = (image) => typeof image === 'string' && image.includes(config.marker);
   const sides = ['top', 'right', 'bottom', 'left'];
+  const mobile = window.matchMedia('(max-width: 959px)');
+
+  // A full-screen fixed body background uses the large viewport so the mobile toolbar cannot
+  // resize it. Other pseudo-elements keep the geometry of their own background.
+  const fillsViewport = (host, style) => host === document.body && style.position === 'fixed'
+    && parseFloat(style.top) === 0 && parseFloat(style.left) === 0
+    && parseFloat(style.width) >= document.documentElement.clientWidth - 1
+    && parseFloat(style.height) >= (window.visualViewport?.height ?? window.innerHeight) - 1;
 
   const layer = () => {
     const el = document.createElement('div');
@@ -32,10 +40,14 @@
     const el = layer();
     el.style.position = cs.position === 'static' ? 'absolute' : cs.position;
     el.style.zIndex = cs.zIndex;
-    sides.forEach((side) => { el.style[side] = cs[side]; });
-    if (sides.some((side) => cs[side] === 'auto')) {
-      el.style.width = cs.width;
-      el.style.height = cs.height;
+    if (fillsViewport(host, cs) && mobile.matches) {
+      el.classList.add('constellationbg--viewport');
+    } else {
+      sides.forEach((side) => { el.style[side] = cs[side]; });
+      if (sides.some((side) => cs[side] === 'auto')) {
+        el.style.width = cs.width;
+        el.style.height = cs.height;
+      }
     }
     if (pseudo === '::before') {
       host.classList.add('constellationbg-host--before');

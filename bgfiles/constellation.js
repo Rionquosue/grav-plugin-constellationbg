@@ -146,9 +146,15 @@
   // Lets the page get on with other work between the slower steps of building the scene.
   const breathe = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 
+  // Writing either dimension clears the backing buffer, even if the value is unchanged.
+  const sizeCanvas = (c, w, h) => {
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+  };
+
   const canvas = (w, h) => {
     const c = document.createElement('canvas');
-    c.width = w; c.height = h;
+    sizeCanvas(c, w, h);
     return c;
   };
 
@@ -1216,7 +1222,7 @@ void main() { o = uColor; }`;
     };
     const fit = () => {
       if (!res) return;
-      el.width = size.w; el.height = size.h;
+      sizeCanvas(el, size.w, size.h);
       const gw = Math.max(1, Math.round(size.w * size.scale)); const gh = Math.max(1, Math.round(size.h * size.scale));
       if (!res.gasTarget || res.gasTarget.w !== gw || res.gasTarget.h !== gh) { drop(res.gasTarget); res.gasTarget = target(gw, gh, res.float); }
       if (!res.overlay || res.overlay.w !== size.w || res.overlay.h !== size.h) { drop(res.overlay); res.overlay = target(size.w, size.h, false); }
@@ -1429,10 +1435,16 @@ void main() { o = uColor; }`;
     const big = canvas(1, 1);
     const bctx = big.getContext('2d', { willReadFrequently: true });
     let ready = null; let soft = null; let softLuma = null; let sharpRow = 0; let busy = false;
+    let sizeRevision = 0; let sharpenRevision = 0;
     // Only the canvas renderer sharpens on the CPU.
     const worker = gpu ? null : sharpenWorker();
     if (worker) {
-      worker.onmessage = (e) => { ready = new ImageData(new Uint8ClampedArray(e.data.data), e.data.w, e.data.h); busy = false; };
+      worker.onmessage = (e) => {
+        busy = false;
+        if (sharpenRevision === sizeRevision) {
+          ready = new ImageData(new Uint8ClampedArray(e.data.data), e.data.w, e.data.h);
+        }
+      };
       worker.onerror = () => { worker.terminate(); workerFailed = true; busy = false; };
     }
     let workerFailed = !worker;
@@ -1444,6 +1456,7 @@ void main() { o = uColor; }`;
       const image = bctx.getImageData(0, 0, w, h);
       if (!workerFailed) {
         busy = true;
+        sharpenRevision = sizeRevision;
         worker.postMessage({ data: image.data.buffer, w, h, amount: SHARPEN }, [image.data.buffer]);
       } else {
         soft = image; softLuma = brightness(image.data, w, h); sharpRow = 0;
@@ -1465,25 +1478,27 @@ void main() { o = uColor; }`;
 
     const resize = () => {
       const box = view.getBoundingClientRect();
-      width = box.width; height = box.height;
       // A hidden layer (such as one in a closed product view) has no size: nothing is drawn until it has.
-      if (width < 1 || height < 1) return;
-      ratio = Math.min(window.devicePixelRatio || 1, 1.5);
-      if (width * height * ratio * ratio > MAX_PIXELS) ratio = Math.sqrt(MAX_PIXELS / (width * height));
+      if (box.width < 1 || box.height < 1) return false;
+      const nextRatio = Math.min(window.devicePixelRatio || 1, 1.5, Math.sqrt(MAX_PIXELS / (box.width * box.height)));
+      if (box.width === width && box.height === height && nextRatio === ratio) return false;
+      width = box.width; height = box.height; ratio = nextRatio;
+      sizeRevision++;
       const dw = Math.max(1, Math.round(width * ratio)); const dh = Math.max(1, Math.round(height * ratio));
       // With WebGL the top canvas only shows the opening, and lets go of its pixels once it is over.
-      if (!viewHidden) { view.width = dw; view.height = dh; }
+      if (!viewHidden) sizeCanvas(view, dw, dh);
       if (!gpu) {
-        nebula.width = Math.max(1, Math.round(dw * NEBULA_SCALE));
-        nebula.height = Math.max(1, Math.round(dh * NEBULA_SCALE));
+        sizeCanvas(nebula, Math.max(1, Math.round(dw * NEBULA_SCALE)), Math.max(1, Math.round(dh * NEBULA_SCALE)));
         const gw = Math.max(1, Math.round(dw * GAS_SCALE)); const gh = Math.max(1, Math.round(dh * GAS_SCALE));
-        big.width = gw; big.height = gh;
-        gasCanvases.forEach((c) => { c.width = gw; c.height = gh; });
+        sizeCanvas(big, gw, gh);
+        gasCanvases.forEach((c) => sizeCanvas(c, gw, gh));
       }
       soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
-      field.width = near.width = dw; field.height = near.height = dh;
+      sizeCanvas(field, dw, dh);
+      sizeCanvas(near, dw, dh);
       fctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      fctx.clearRect(0, 0, width, height);
       scene.field.forEach((s) => {
         fctx.globalAlpha = s.alpha;
         fctx.fillStyle = s.color;
@@ -1494,10 +1509,10 @@ void main() { o = uColor; }`;
       if (gpu) {
         gpu.size(dw, dh, burst < 1 ? FLIGHT_SCALE : GL_GAS_SCALE);
         gpu.field(field);
-        return;
+      } else {
+        redrawAll();
       }
-      // A new size clears the gas canvas, so the whole gas is redrawn at once.
-      redrawAll();
+      return true;
     };
 
     const redrawAll = () => {
@@ -2245,12 +2260,16 @@ void main() { o = uColor; }`;
     };
 
     let stopped = false;
+    let resizePending = true;
     const loop = (now) => {
       // A site that swaps pages in place may take the layer out; the galaxy then stops for good.
       if (!layer.isConnected) { stop(); return; }
       requestAnimationFrame(loop);
-      if (!onScreen || document.hidden || width < 1 || height < 1) return;
-      if (now - last < FRAME_MS - 1) return;
+      if (!onScreen || document.hidden) return;
+      // Keep the old bitmap through layout and replace it in the same animation frame as the draw.
+      const resized = resizePending && resize();
+      resizePending = false;
+      if (width < 1 || height < 1 || (!resized && now - last < FRAME_MS - 1)) return;
       last = now;
       draw(now);
     };
@@ -2266,7 +2285,7 @@ void main() { o = uColor; }`;
     window.addEventListener('pointermove', onPointer, { passive: true });
     window.addEventListener('touchmove', onTouch, { passive: true });
 
-    const sizes = new ResizeObserver(resize);
+    const sizes = new ResizeObserver(() => { resizePending = true; });
     sizes.observe(view);
     const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; });
     sight.observe(view);
@@ -2294,7 +2313,6 @@ void main() { o = uColor; }`;
       if (gpu) gpu.destroy();
       if (worker) worker.terminate();
     };
-    resize();
     requestAnimationFrame(loop);
   };
 
