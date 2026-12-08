@@ -1336,11 +1336,14 @@ void main() { o = uColor; }`;
 
   let scene = null;
 
+  const active = new WeakSet();
   const start = (layer) => {
+    if (active.has(layer)) return;
     const view = layer.querySelector('canvas.constellation');
     const gas = layer.querySelector('canvas.constellation-gas');
     const field = layer.querySelector('canvas.constellation-field');
     if (!view || !gas || !field) return;
+    active.add(layer);
     if (!scene) scene = buildScene();
     const ctx = view.getContext('2d');
     // WebGL2 where it runs well (or wherever it runs, if the site asks for it); otherwise the canvases
@@ -1749,6 +1752,7 @@ void main() { o = uColor; }`;
     if (returning) {
       collapseAt = -Infinity;
       scene.ready.then(() => {
+        if (stopped) return;
         revealClouds();
         if (width >= 1 && height >= 1) redrawAll();
       });
@@ -2201,6 +2205,8 @@ void main() { o = uColor; }`;
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      active.delete(layer);
+      layer.removeEventListener('constellationbg:unmount', stop);
       cancelAnimationFrame(animation);
       clearTimeout(idle);
       document.removeEventListener('visibilitychange', schedule);
@@ -2213,6 +2219,7 @@ void main() { o = uColor; }`;
       if (gpu) gpu.destroy();
       if (worker) worker.terminate();
     };
+    layer.addEventListener('constellationbg:unmount', stop);
     animation = requestAnimationFrame(loop);
   };
 

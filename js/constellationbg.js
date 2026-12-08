@@ -51,29 +51,58 @@
   };
 
   // The element's own background: the layer fills the element, behind its content.
+  const fitElement = (host, el) => {
+    const style = getComputedStyle(host);
+    if (host === document.body && style.backgroundAttachment === 'fixed') {
+      el.classList.add('constellationbg--viewport');
+      el.style.position = 'fixed';
+      pinViewport(el);
+    } else {
+      el.classList.remove('constellationbg--viewport');
+      if (viewportSizes.delete(el)) {
+        el.style.removeProperty('width');
+        el.style.removeProperty('height');
+      }
+      el.style.removeProperty('position');
+      if (style.position === 'static') host.style.position = 'relative';
+    }
+  };
+
   const mountOnElement = (host) => {
     const el = layer();
-    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
     host.classList.add('constellationbg-host');
     host.prepend(el);
+    fitElement(host, el);
     return el;
   };
 
   // A ::before or ::after background: the layer takes the pseudo-element's place and box.
-  const mountOnPseudo = (host, pseudo) => {
+  const fitPseudo = (host, pseudo, el) => {
     const cs = getComputedStyle(host, pseudo);
-    const el = layer();
     el.style.position = cs.position === 'static' ? 'absolute' : cs.position;
     el.style.zIndex = cs.zIndex;
-    if (fillsViewport(host, cs)) {
-      el.classList.add('constellationbg--viewport');
+    const fullscreen = fillsViewport(host, cs) && cs.transform === 'none' && cs.translate === 'none';
+    if (fullscreen) {
+      if (!el.classList.contains('constellationbg--viewport')) {
+        el.style.cssText = '';
+        el.style.position = 'fixed';
+        el.style.zIndex = cs.zIndex;
+        el.classList.add('constellationbg--viewport');
+      }
+      pinViewport(el);
     } else {
-      sides.forEach((side) => { el.style[side] = cs[side]; });
-      if (sides.some((side) => cs[side] === 'auto')) {
-        el.style.width = cs.width;
-        el.style.height = cs.height;
+      viewportSizes.delete(el);
+      el.classList.remove('constellationbg--viewport');
+      for (const property of [...sides, 'width', 'height', 'boxSizing', 'marginTop', 'marginRight',
+        'marginBottom', 'marginLeft', 'transform', 'transformOrigin', 'translate', 'scale', 'rotate']) {
+        el.style[property] = cs[property];
       }
     }
+  };
+
+  const mountOnPseudo = (host, pseudo) => {
+    const el = layer();
+    fitPseudo(host, pseudo, el);
     if (pseudo === '::before') {
       host.classList.add('constellationbg-host--before');
       host.prepend(el);
@@ -103,6 +132,8 @@
   let renderer = null;
 
   const unmount = ({ host, pseudo, el }) => {
+    pending.unobserve(el);
+    el.dispatchEvent(new Event('constellationbg:unmount'));
     el.remove();
     host.classList.remove(HOST_CLASS[pseudo]);
   };
@@ -119,10 +150,23 @@
     return renderer;
   };
 
+  // Hidden product dialogs can contain many markers. Allocate their renderer on first visibility.
+  const pending = new IntersectionObserver((entries) => {
+    for (const { target: el, isIntersecting } of entries) {
+      if (!isIntersecting || !el.isConnected || !el.getClientRects().length) continue;
+      pending.unobserve(el);
+      loadRenderer().then(() => {
+        if (el.isConnected) el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true }));
+      });
+    }
+  });
+
   const scan = () => {
     mounted = mounted.filter((m) => {
       const keep = m.host.isConnected && m.el.isConnected && stillUsesMarker(m.host, m.pseudo);
       if (!keep) unmount(m);
+      else if (m.pseudo) fitPseudo(m.host, m.pseudo, m.el);
+      else fitElement(m.host, m.el);
       return keep;
     });
 
@@ -139,15 +183,24 @@
     // The layers go in at once (black until drawn); the renderer starts them when it has loaded.
     const added = found.map(([host, pseudo]) => ({ host, pseudo, el: pseudo ? mountOnPseudo(host, pseudo) : mountOnElement(host) }));
     mounted.push(...added);
-    loadRenderer().then(() => added.forEach(({ el }) => {
-      if (el.isConnected) el.dispatchEvent(new CustomEvent('constellationbg:mount', { bubbles: true }));
-    }));
+    added.forEach(({ el }) => pending.observe(el));
   };
+
+  // Page builders may detach a host without requesting a new marker scan.
+  new MutationObserver((records) => {
+    if (!mounted.length || !records.some(record => record.removedNodes.length)) return;
+    mounted = mounted.filter(m => {
+      if (m.host.isConnected && m.el.isConnected) return true;
+      unmount(m);
+      return false;
+    });
+  }).observe(document.body, { childList: true, subtree: true });
 
   scan();
   const resizeViewports = () => {
-    mounted.forEach(({ el }) => {
-      if (el.classList.contains('constellationbg--viewport')) pinViewport(el);
+    mounted.forEach(({ host, pseudo, el }) => {
+      if (pseudo) fitPseudo(host, pseudo, el);
+      else if (host === document.body) fitElement(host, el);
     });
   };
   window.addEventListener('resize', resizeViewports, { passive: true });
