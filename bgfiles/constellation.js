@@ -887,8 +887,8 @@
 
   // WebGL draws the gas into a reusable framebuffer, sharpens it under the distant field,
   // then draws birth clouds in depth order and adds stars directly to the output.
-  const GL_DETAIL = 1.5;   // the clouds' resolution for WebGL, against the canvas renderer's
-  const GL_GAS_SCALE = 0.7; // the gas's resolution for WebGL, against the screen's
+  const GL_DETAIL = 2;   // the clouds' resolution for WebGL, against the canvas renderer's
+  const GL_GAS_SCALE = 1; // the gas's resolution for WebGL, against the screen's
   const GL_SIDE = 96 * 2 * GL_DETAIL; // the side of each gas sprite's layer in the texture array (the largest)
   const glRenderer = (el, force, layerCount) => {
     let gl = null;
@@ -1007,6 +1007,12 @@ void main() {
 uniform vec4 uColor;
 out vec4 o;
 void main() { o = uColor; }`;
+    // The stars' layer laid over the galaxy, each star covering what is behind it by its own alpha.
+    const COPY_FS = `${head}
+uniform sampler2D uTex;
+in vec2 vUv;
+out vec4 o;
+void main() { o = texture(uTex, vUv); }`;
 
     const shader = (type, src) => {
       const s = gl.createShader(type);
@@ -1047,11 +1053,11 @@ void main() { o = uColor; }`;
       const r = {
         gas: program(quad, GAS_FS), sprite: program(quad, SPRITE_FS), line: program(line, LINE_FS),
         glow: program(full, GLOW_FS), compose: program(full, COMPOSE_FS),
-        solid: program(full, SOLID_FS),
+        solid: program(full, SOLID_FS), copy: program(full, COPY_FS),
         // Half floats for the gas where the browser can draw to them, so its faint gradients don't band.
         float: Boolean(gl.getExtension('EXT_color_buffer_float')),
         textures: new Map(), layers: new Map(), mips: false,
-        gasTarget: null, field: null,
+        gasTarget: null, overlay: null, field: null,
       };
       [quad, line, full].forEach((vertex) => gl.deleteShader(vertex));
       r.vao = gl.createVertexArray();
@@ -1202,6 +1208,7 @@ void main() { o = uColor; }`;
       sizeCanvas(el, size.w, size.h);
       const gw = Math.max(1, Math.round(size.w * size.scale)); const gh = Math.max(1, Math.round(size.h * size.scale));
       if (!res.gasTarget || res.gasTarget.w !== gw || res.gasTarget.h !== gh) { drop(res.gasTarget); res.gasTarget = target(gw, gh, res.float); }
+      if (!res.overlay || res.overlay.w !== size.w || res.overlay.h !== size.h) { drop(res.overlay); res.overlay = target(size.w, size.h, false); }
     };
 
     try {
@@ -1301,7 +1308,17 @@ void main() { o = uColor; }`;
           quads(res.gas, gasList, res.array, gl.TEXTURE_2D_ARRAY);
         }
 
-        // Compose the gas, field and birth clouds directly into the output.
+        // The stars and constellation lines, added up on their own layer.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, res.overlay.fb);
+        gl.viewport(0, 0, size.w, size.h);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        sprites.forEach((l, source) => quads(res.sprite, l, texture(source)));
+        quads(res.line, lineList, null);
+
+        // Compose the gas, field and birth clouds into the output, then the stars' layer over them.
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, size.w, size.h);
         gl.disable(gl.BLEND);
@@ -1320,9 +1337,10 @@ void main() { o = uColor; }`;
           gl.uniform4f(res.solid.u.uColor, 0, 0, 0, 1 - galaxy);
           full();
         }
-        gl.blendFunc(gl.ONE, gl.ONE);
-        sprites.forEach((l, source) => quads(res.sprite, l, texture(source)));
-        quads(res.line, lineList, null);
+        gl.useProgram(res.copy.p);
+        gl.bindTexture(gl.TEXTURE_2D, res.overlay.tex);
+        gl.uniform1i(res.copy.u.uTex, 0);
+        full();
         lists.forEach((l) => { l.n = 0; });
       },
       // Lets go of the GPU, for a galaxy taken off the page.
