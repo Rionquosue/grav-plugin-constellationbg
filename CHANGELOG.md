@@ -1,3 +1,11 @@
+# v0.1.8
+## 12/08/2026
+
+1. [](#improved)
+    * Reuse settled WebGL gas between frames while keeping stars and pointer highlights animated. Reduce cloud texture memory and avoid drawing offscreen.
+    * Stream cloud generation one slice at a time and move Canvas sharpening readback into a worker where supported. Retain the pixel-buffer and main-thread fallbacks.
+    * Ship a smaller renderer in the release archive while preserving readable development source.
+
 # v0.1.7
 ## 12/06/2026
 

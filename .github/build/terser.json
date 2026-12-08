@@ -1,0 +1,10 @@
+{
+  "compress": false,
+  "mangle": {
+    "reserved": [
+      "NOISE3_SCALE", "random", "rgb", "mix", "clamp", "permutation", "fade", "lerp",
+      "noiseField3", "clumpShape", "tubes", "laneShape", "pillarShape", "enlarge",
+      "sharpen", "volumePixels", "cloudPlan", "brightness", "unsharp"
+    ]
+  }
+}

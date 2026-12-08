@@ -1,25 +1,16 @@
-// Cosmic background: a slowly turning 3D nebula of gas clouds and stars. Everything is placed from
-// the seed, so the same seed always gives the same sky. Moving the pointer or a finger across it
-// highlights the nearest constellation. Capped at 30 frames a second. The cloud sprites are marched
-// at a low resolution in a pool of workers, then enlarged and sharpened, and kept in IndexedDB.
-// - WebGL2 (see glRenderer), where the browser runs it on a graphics card: one canvas. The whole gas
-//   is drawn every frame at full resolution from sprites built at twice the canvas renderer's
-//   resolution, then sharpened as it is composed with the distant stars, birth clouds and stars.
-// - The 2D canvas, everywhere else. The gas moves by at most two pixels a second, so it is drawn at
-//   half resolution, a 24th at a time so no single frame carries it, then sharpened (in a worker
-//   where the page allows one) onto canvases that crossfade, which the browser scales up. A still
-//   field of faint distant stars has its own canvas, drawn only when the size changes; the birth
-//   clouds are elements moved by CSS transforms; the stars are drawn on the top canvas.
+// Seeded, interactive galaxy at 30 fps. Workers build and cache cloud sprites in IndexedDB.
+// WebGL reuses the slowly moving gas between frames. Canvas redraws it in slices
+// and crossfades completed images. Both backends animate foreground stars every frame.
 (() => {
   const FRAME_MS = 1000 / 30;
   const NEBULA_EVERY = 24;
   const NEBULA_SCALE = 0.5;
-  const GAS_SCALE = 0.5;
   const NEAR_EVERY = 6;
   const FLIGHT_SCALE = 0.25;
   const OCCLUDE_CELL = 64;
   const MAX_PIXELS = 2200000;
-  const TILT = 1.05;
+  const SIN_TILT = Math.sin(1.05);
+  const COS_TILT = Math.cos(1.05);
   const CAMERA = 2.2;
   const TURN = (2 * Math.PI) / 1800 * 0.8;
   const BREATHE_SECONDS = 240;
@@ -97,26 +88,23 @@
   // outlines are: it gives contours a fractal dimension of about 1.36, the value measured for the
   // edges of real molecular clouds at every scale (Combes 1998; Sanchez, Alfaro & Perez 2008).
   // It returns values centred on about 0.47, spread by about 0.12.
-  const noiseField = (rand) => {
+  const permutation = (rand) => {
     const order = Array.from({ length: 256 }, (_, i) => i);
     for (let i = 255; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
       [order[i], order[j]] = [order[j], order[i]];
     }
-    const perm = Uint8Array.from({ length: 512 }, (_, i) => order[i & 255]);
-    const grad = (h, x, y) => {
-      switch (h & 7) {
-        case 0: return x + y;
-        case 1: return -x + y;
-        case 2: return x - y;
-        case 3: return -x - y;
-        case 4: return x;
-        case 5: return -x;
-        case 6: return y;
-        default: return -y;
-      }
-    };
-    const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+    return Uint8Array.from({ length: 512 }, (_, i) => order[i & 255]);
+  };
+
+  const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  const noiseField = (rand) => {
+    const perm = permutation(rand);
+    const gx = [1, -1, 1, -1, 1, -1, 0, 0];
+    const gy = [1, 1, -1, -1, 0, 0, 1, -1];
+    const grad = (h, x, y) => gx[h & 7] * x + gy[h & 7] * y;
     const perlin = (x, y) => {
       const xi = Math.floor(x); const yi = Math.floor(y);
       const X = xi & 255; const Y = yi & 255;
@@ -124,9 +112,9 @@
       const u = fade(xf); const v = fade(yf);
       const aa = perm[perm[X] + Y]; const ab = perm[perm[X] + Y + 1];
       const ba = perm[perm[X + 1] + Y]; const bb = perm[perm[X + 1] + Y + 1];
-      const top = grad(aa, xf, yf) + (grad(ba, xf - 1, yf) - grad(aa, xf, yf)) * u;
-      const bottom = grad(ab, xf, yf - 1) + (grad(bb, xf - 1, yf - 1) - grad(ab, xf, yf - 1)) * u;
-      return top + (bottom - top) * v;
+      const top = lerp(grad(aa, xf, yf), grad(ba, xf - 1, yf), u);
+      const bottom = lerp(grad(ab, xf, yf - 1), grad(bb, xf - 1, yf - 1), u);
+      return lerp(top, bottom, v);
     };
     return (x, y, octaves = 6) => {
       let sum = 0; let amp = 0.5;
@@ -150,6 +138,10 @@
   const sizeCanvas = (c, w, h) => {
     if (c.width !== w) c.width = w;
     if (c.height !== h) c.height = h;
+  };
+
+  const sizeScaled = (c, w, h, scale) => {
+    sizeCanvas(c, Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
   };
 
   const canvas = (w, h) => {
@@ -190,19 +182,12 @@
   // The same fractal noise in three dimensions, for the clouds that are built as volumes: Perlin's
   // improved gradient noise, with the octaves fading as in the flat noise above.
   const noiseField3 = (rand) => {
-    const order = Array.from({ length: 256 }, (_, i) => i);
-    for (let i = 255; i > 0; i--) {
-      const j = Math.floor(rand() * (i + 1));
-      [order[i], order[j]] = [order[j], order[i]];
-    }
-    const perm = Uint8Array.from({ length: 512 }, (_, i) => order[i & 255]);
-    const fade = (t) => t * t * t * (t * (t * 6 - 15) + 10);
-    const lerp = (a, b, t) => a + (b - a) * t;
-    const grad = (h, x, y, z) => {
-      const u = h < 8 ? x : y;
-      const v = h < 4 ? y : (h === 12 || h === 14 ? x : z);
-      return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
-    };
+    const perm = permutation(rand);
+    // Coefficients of the 16 improved Perlin gradients, indexed by the lattice hash.
+    const gx = [1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0];
+    const gy = [1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1];
+    const gz = [0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1];
+    const grad = (h, x, y, z) => gx[h] * x + gy[h] * y + gz[h] * z;
     const perlin = (x, y, z) => {
       const xi = Math.floor(x); const yi = Math.floor(y); const zi = Math.floor(z);
       const X = xi & 255; const Y = yi & 255; const Z = zi & 255;
@@ -239,7 +224,7 @@
       const a = rand() * Math.PI * 2; const d = rand() * (0.6 - r);
       return [Math.cos(a) * d, Math.sin(a) * d, (rand() - 0.5) * 0.3, r];
     });
-    return (u, v, w) => {
+    const shape = (u, v, w) => {
       let best = -9;
       for (let k = 0; k < lumps.length; k++) {
         const [x, y, z, r] = lumps[k];
@@ -248,20 +233,26 @@
       }
       return best;
     };
+    shape.depth = Math.max(...lumps.map(([, , z, radius]) => Math.abs(z) + radius));
+    return shape;
   };
 
   // Tapered tubes: each runs from (x0, y0) with radius r0 to (x1, y1) with radius r1, in the middle plane.
-  const tubes = (list) => (u, v, w) => {
-    let best = -9;
-    for (let k = 0; k < list.length; k++) {
-      const q = list[k];
-      const ax = q.x1 - q.x0; const ay = q.y1 - q.y0;
-      const t = clamp(((u - q.x0) * ax + (v - q.y0) * ay) / (ax * ax + ay * ay));
-      const dx = u - q.x0 - ax * t; const dy = v - q.y0 - ay * t;
-      const s = q.r0 + (q.r1 - q.r0) * t - Math.sqrt(dx * dx + dy * dy + w * w);
-      if (s > best) best = s;
-    }
-    return best;
+  const tubes = (list) => {
+    const shape = (u, v, w) => {
+      let best = -9;
+      for (let k = 0; k < list.length; k++) {
+        const q = list[k];
+        const ax = q.x1 - q.x0; const ay = q.y1 - q.y0;
+        const t = clamp(((u - q.x0) * ax + (v - q.y0) * ay) / (ax * ax + ay * ay));
+        const dx = u - q.x0 - ax * t; const dy = v - q.y0 - ay * t;
+        const s = q.r0 + (q.r1 - q.r0) * t - Math.sqrt(dx * dx + dy * dy + w * w);
+        if (s > best) best = s;
+      }
+      return best;
+    };
+    shape.depth = Math.max(...list.map(q => Math.max(q.r0, q.r1)));
+    return shape;
   };
 
   // A dust lane: a long, bent band across the box, at any angle to the light.
@@ -314,25 +305,20 @@
   // An unsharp mask: each pixel pushed away from the blur of its neighbours, by the given amount,
   // which brings back crisp edges after enlarging.
   const sharpen = (img, n, channels, amount = 1) => {
-    const blur = new Float32Array(img.length);
-    const tmp = new Float32Array(img.length);
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        const l = Math.max(0, x - 1); const r = Math.min(n - 1, x + 1);
-        for (let c = 0; c < channels; c++) {
-          tmp[(y * n + x) * channels + c] = (img[(y * n + l) * channels + c] + 2 * img[(y * n + x) * channels + c] + img[(y * n + r) * channels + c]) / 4;
-        }
-      }
+    const across = new Float32Array(img.length);
+    const row = n * channels;
+    for (let i = 0; i < img.length; i++) {
+      const col = i % row;
+      const left = col < channels ? i : i - channels;
+      const right = col + channels >= row ? i : i + channels;
+      across[i] = (img[left] + 2 * img[i] + img[right]) / 4;
     }
-    for (let y = 0; y < n; y++) {
-      const u = Math.max(0, y - 1); const d = Math.min(n - 1, y + 1);
-      for (let x = 0; x < n; x++) {
-        for (let c = 0; c < channels; c++) {
-          blur[(y * n + x) * channels + c] = (tmp[(u * n + x) * channels + c] + 2 * tmp[(y * n + x) * channels + c] + tmp[(d * n + x) * channels + c]) / 4;
-        }
-      }
+    for (let i = 0; i < img.length; i++) {
+      const up = i < row ? i : i - row;
+      const down = i + row >= img.length ? i : i + row;
+      const blur = Math.fround((across[up] + 2 * across[i] + across[down]) / 4);
+      img[i] = Math.max(0, img[i] + (img[i] - blur) * amount);
     }
-    for (let i = 0; i < img.length; i++) img[i] = Math.max(0, img[i] + (img[i] - blur[i]) * amount);
     return img;
   };
 
@@ -349,41 +335,46 @@
   // Returns the pixels of two sprites: the absorbing body (its alpha; its colour is look.dark), drawn
   // over what is behind, and the glow (RGBA), added on top; and the cover map. It needs no page, so it
   // runs in a worker too; pause() lets the page breathe when it runs on the page's own thread.
-  const volumePixels = async (n3, rand, look, pause) => {
+  const volumePixels = async (n3, offsets, look, pause) => {
     const N = look.size; const D = look.depth;
     const px = 2 / N; const dz = 2 / D; const plane = N * N;
     const { shape, warp, bump } = look;
-    const ox = rand() * 100; const oy = rand() * 100; const oz = rand() * 100;
+    const [ox, oy, oz] = offsets;
     const reach = (warp + bump) * 0.35 + 0.05;
     // The push is smooth, so it is worked out on a grid four times coarser across and filled in
     // between, which saves most of the cost.
     const G = 4; const M = Math.ceil(N / G) + 1;
-    const push = new Float32Array(M * M * D * 3);
+    const push = new Float32Array(M * M * 3);
+    const positions = Array.from({ length: N }, (_, i) => (i + 0.5) * px - 1);
+    const tiles = positions.map((_, i) => Math.floor(i / G));
+    const fractions = tiles.map((tile, i) => (i - tile * G) / G);
+    const rho = new Float32Array(plane);
+    const halo = new Float32Array(plane);
+    const transmission = new Float64Array(plane).fill(1);
+    const lit = new Float64Array(plane), own = new Float64Array(plane), boil = new Float64Array(plane);
     for (let z = 0; z < D; z++) {
       const w = (z + 0.5) * dz - 1;
+      if (Math.abs(w) > shape.depth + reach) continue;
+      rho.fill(0);
+      halo.fill(0);
       for (let gy = 0; gy < M; gy++) {
         const v = (gy * G + 0.5) * px - 1;
         for (let gx = 0; gx < M; gx++) {
           const u = (gx * G + 0.5) * px - 1;
-          const k = ((z * M + gy) * M + gx) * 3;
+          const k = (gy * M + gx) * 3;
           push[k] = (n3(ox + u * 1.4, oy + v * 1.4, oz + w * 1.4, 2) - 0.47) * warp;
           push[k + 1] = (n3(ox + 7.1 + u * 1.4, oy + 3.4 + v * 1.4, oz + 1.9 + w * 1.4, 2) - 0.47) * warp;
           push[k + 2] = (n3(ox + 2.3 + u * 1.4, oy + 9.6 + v * 1.4, oz + 5.2 + w * 1.4, 2) - 0.47) * warp;
         }
       }
-    }
-    const rho = new Float32Array(plane * D);
-    const halo = new Float32Array(plane * D);
-    for (let z = 0; z < D; z++) {
-      const w = (z + 0.5) * dz - 1;
       for (let y = 0; y < N; y++) {
-        const v = (y + 0.5) * px - 1;
-        const gy = Math.floor(y / G); const fy = (y - gy * G) / G;
+        const v = positions[y];
+        const gy = tiles[y]; const fy = fractions[y];
         for (let x = 0; x < N; x++) {
-          const u = (x + 0.5) * px - 1;
+          const u = positions[x];
           if (shape(u, v, w) < -reach) continue;
-          const gx = Math.floor(x / G); const fx = (x - gx * G) / G;
-          const k00 = ((z * M + gy) * M + gx) * 3; const k10 = k00 + 3; const k01 = k00 + M * 3; const k11 = k01 + 3;
+          const gx = tiles[x]; const fx = fractions[x];
+          const k00 = (gy * M + gx) * 3; const k10 = k00 + 3; const k01 = k00 + M * 3; const k11 = k01 + 3;
           const a00 = (1 - fx) * (1 - fy); const a10 = fx * (1 - fy); const a01 = (1 - fx) * fy; const a11 = fx * fy;
           const wu = u + push[k00] * a00 + push[k10] * a10 + push[k01] * a01 + push[k11] * a11;
           const wv = v + push[k00 + 1] * a00 + push[k10 + 1] * a10 + push[k01 + 1] * a01 + push[k11 + 1] * a11;
@@ -399,47 +390,39 @@
             strands = 1 - look.streak * (1 - ridge ** 3);
           }
           const edge = clamp((1 - Math.max(Math.abs(u), Math.abs(v))) * 7) * clamp((u + 1.05) * 2.2);
-          const i = z * plane + y * N + x;
+          const i = y * N + x;
           if (s > 0) rho[i] = clamp(s / look.soft) ** 0.8 * strands * edge;
           // Just outside: a thin halo of gas boiling off the surface, which glows where the light reaches it.
           else if (look.haloGain) halo[i] = Math.exp(s / 0.05) * edge;
         }
       }
-      if (z % 3 === 2) await pause();
-    }
-    // The core's light at each point, after the gas between it and the core has taken its share.
-    const light = new Float32Array(plane * D);
-    for (let z = 0; z < D; z++) {
+      // Sweep from the light and integrate into the view ray while this slice is hot.
       for (let y = 0; y < N; y++) {
         let depth = 0;
         for (let x = N - 1; x >= 0; x--) {
-          const i = z * plane + y * N + x;
-          light[i] = Math.exp(-depth);
-          depth += rho[i] * px * look.sigmaLight;
+          const i = y * N + x, r = rho[i];
+          if (!r && !halo[i]) continue;
+          const light = Math.fround(Math.exp(-depth)), through = transmission[i];
+          if (halo[i]) boil[i] += through * halo[i] * light * dz;
+          if (!r) continue;
+          depth += r * px * look.sigmaLight;
+          lit[i] += through * r * light * look.sigmaLight * dz;
+          own[i] += through * r * (0.3 + 0.7 * light) * dz;
+          transmission[i] *= Math.exp(-look.sigmaView * r * dz);
         }
       }
+      if (z % 3 === 2) await pause();
     }
     const { rim, body, dark } = look;
     const cool = look.halo || rim;
-    // Light added (red, green, blue) and light let through, per pixel.
     const glow = new Float32Array(plane * 3);
     const cover = new Float32Array(plane);
     for (let i = 0; i < plane; i++) {
-      let through = 1; let lit = 0; let own = 0; let boil = 0;
-      for (let z = 0; z < D; z++) {
-        const k = z * plane + i;
-        const r = rho[k];
-        if (halo[k]) boil += through * halo[k] * light[k] * dz;
-        if (!r) continue;
-        lit += through * r * light[k] * look.sigmaLight * dz;
-        own += through * r * (0.3 + 0.7 * light[k]) * dz;
-        through *= Math.exp(-look.sigmaView * r * dz);
-      }
-      const fl = 1 - Math.exp(-lit * look.rimGain);
-      const fo = 1 - Math.exp(-own * look.bodyGain);
-      const fh = 1 - Math.exp(-boil * (look.haloGain || 0));
+      const fl = 1 - Math.exp(-lit[i] * look.rimGain);
+      const fo = 1 - Math.exp(-own[i] * look.bodyGain);
+      const fh = 1 - Math.exp(-boil[i] * (look.haloGain || 0));
       for (let c = 0; c < 3; c++) glow[i * 3 + c] = rim[c] * fl + body[c] * fo + cool[c] * fh;
-      cover[i] = 1 - through;
+      cover[i] = 1 - transmission[i];
     }
     // The volume is marched at a lower resolution, which costs far less, then enlarged and sharpened.
     const S = N * 2;
@@ -524,30 +507,43 @@
     }
   };
 
-  // A worker that runs the unsharp mask off the page's own thread. Returns null where workers
-  // can't be made, as on sites whose security policy forbids them.
-  const sharpenWorker = () => {
+  // Both worker paths use generated source so the page can run the identical math if blocked.
+  const workersFor = (code, count) => {
+    const workers = [];
+    let url;
     try {
-      const code = `const brightness = ${brightness.toString()};
-        const unsharp = ${unsharp.toString()};
-        onmessage = (e) => {
-          const { data, w, h, amount } = e.data;
-          const px = new Uint8ClampedArray(data);
-          unsharp(px, w, h, amount, brightness(px, w, h));
-          postMessage({ data: px.buffer, w, h }, [px.buffer]);
-        };`;
-      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      const worker = new Worker(url);
-      URL.revokeObjectURL(url);
-      return worker;
+      url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      for (let i = 0; i < count; i++) workers.push(new Worker(url));
     } catch (e) {
-      return null;
+      workers.splice(0).forEach((worker) => worker.terminate());
+    } finally {
+      if (url) URL.revokeObjectURL(url);
     }
+    return workers;
   };
 
-  // The galaxy, in world units: a disc of radius about 1 in the x-z plane, with two spiral arms.
-  // Everything is placed at once; the volume clouds are slow to build, so their sprites are filled
-  // in afterwards (see growClouds), and each cloud shows as soon as its sprite is ready.
+  // A worker that runs the unsharp mask off the page's own thread. Returns null where workers
+  // can't be made, as on sites whose security policy forbids them.
+  const sharpenWorker = () => workersFor(`
+    const brightness = ${brightness}; const unsharp = ${unsharp};
+    let stage;
+    const readBitmap = (bitmap) => {
+      const { width: w, height: h } = bitmap;
+      if (!stage) stage = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+      if (stage.canvas.width !== w) stage.canvas.width = w;
+      if (stage.canvas.height !== h) stage.canvas.height = h;
+      stage.globalCompositeOperation = 'copy';
+      stage.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      return stage.getImageData(0, 0, w, h).data;
+    };
+    onmessage = ({ data: { pixels, w, h, amount } }) => {
+      const px = pixels instanceof ArrayBuffer ? new Uint8ClampedArray(pixels) : readBitmap(pixels);
+      unsharp(px, w, h, amount, brightness(px, w, h));
+      postMessage({ data: px.buffer, w, h }, [px.buffer]);
+    };
+  `, 1)[0] ?? null;
+
   const buildScene = () => {
     const rand = random(settings.seed);
     // The noise draws on its own stream of the seed, so changing it doesn't move the rest of the sky.
@@ -720,17 +716,18 @@
         }]);
       }
     }
-    return { n3, shapeRand, jobs };
+    jobs.forEach((job) => job.push([shapeRand() * 100, shapeRand() * 100, shapeRand() * 100]));
+    return { n3, jobs };
   };
 
   // Builds the volume clouds in order, handing each one's pixels to done(role, index, pixels). Jobs in
   // skip ("role:index") are passed over, though their draws on the random stream are still made, so
   // the rest come out as they would have.
   const generateClouds = async (seed, colors, counts, detail, skip, pause, done) => {
-    const { n3, shapeRand, jobs } = cloudPlan(seed, colors, counts, detail);
-    for (const [role, i, look] of jobs) {
-      if (skip.has(`${role}:${i}`)) { shapeRand(); shapeRand(); shapeRand(); continue; }
-      await done(role, i, await volumePixels(n3, shapeRand, look, pause));
+    const { n3, jobs } = cloudPlan(seed, colors, counts, detail);
+    for (const [role, i, look, offsets] of jobs) {
+      if (skip.has(`${role}:${i}`)) continue;
+      await done(role, i, await volumePixels(n3, offsets, look, pause));
       await pause();
     }
   };
@@ -739,49 +736,29 @@
   // change to the builder leaves the old clouds behind.
   const CLOUD_CODE = `const NOISE3_SCALE = ${NOISE3_SCALE};
     const random = ${random}; const rgb = ${rgb}; const mix = ${mix}; const clamp = ${clamp};
+    const permutation = ${permutation}; const fade = ${fade}; const lerp = ${lerp};
     const noiseField3 = ${noiseField3}; const clumpShape = ${clumpShape}; const tubes = ${tubes};
     const laneShape = ${laneShape}; const pillarShape = ${pillarShape}; const enlarge = ${enlarge};
-    const sharpen = ${sharpen}; const volumePixels = ${volumePixels}; const cloudPlan = ${cloudPlan};
-    const generateClouds = ${generateClouds};`;
+    const sharpen = ${sharpen}; const volumePixels = ${volumePixels}; const cloudPlan = ${cloudPlan};`;
   const cloudCodeHash = (() => {
     let h = 0x811c9dc5;
     for (let i = 0; i < CLOUD_CODE.length; i++) { h ^= CLOUD_CODE.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
     return h.toString(36);
   })();
 
-  // A worker that builds the clouds off the page's own thread, posting each as it is done. Null where
-  // workers can't be made.
-  // Workers that build clouds off the page's own thread, as a pool: each makes the plan once, draws
-  // every job's three noise offsets in the serial order (so any job comes out exactly as the serial
-  // build makes it), then builds the jobs it is given one at a time. Empty where workers can't be made.
-  const cloudWorkers = (count) => {
-    const code = `${CLOUD_CODE}
-      let plan = null; let offsets = null;
-      onmessage = async (e) => {
-        const d = e.data;
-        if (d.plan) {
-          plan = cloudPlan(d.seed, d.colors, d.counts, d.detail);
-          offsets = plan.jobs.map(() => [plan.shapeRand(), plan.shapeRand(), plan.shapeRand()]);
-          postMessage({ keys: plan.jobs.map(([role, i]) => role + ':' + i) });
-          return;
-        }
-        const [role, i, look] = plan.jobs[d.job];
-        const o = offsets[d.job]; let n = 0;
-        const px = await volumePixels(plan.n3, () => o[n++], look, () => null);
-        postMessage({ role, i, px }, [px.absorb.buffer, px.emit.buffer, px.cover.buffer]);
-      };`;
-    let url = null;
-    const workers = [];
-    try {
-      url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-      for (let k = 0; k < count; k++) workers.push(new Worker(url));
-    } catch (e) {
-      workers.forEach((w) => w.terminate());
-      workers.length = 0;
-    }
-    if (url) URL.revokeObjectURL(url);
-    return workers;
-  };
+  const cloudWorkers = (count) => workersFor(`${CLOUD_CODE}
+    let plan;
+    onmessage = async ({ data }) => {
+      if (data.plan) {
+        plan = cloudPlan(data.seed, data.colors, data.counts, data.detail);
+        postMessage({ keys: plan.jobs.map(([role, i]) => role + ':' + i) });
+        return;
+      }
+      const [role, i, look, offsets] = plan.jobs[data.job];
+      const px = await volumePixels(plan.n3, offsets, look, () => null);
+      postMessage({ role, i, px }, [px.absorb.buffer, px.emit.buffer, px.cover.buffer]);
+    };
+  `, count);
 
   // Clouds kept between visits, in IndexedDB, under the builder's hash, the seed and the colours.
   // Anything kept under another name is cleared out. Every step gives up quietly where storage isn't
@@ -831,7 +808,7 @@
         body.data[i * 4 + 3] = px.absorb[i];
       }
       absorb.getContext('2d').putImageData(body, 0, 0);
-      emit.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px.emit), S, S), 0, 0);
+      emit.getContext('2d').putImageData(new ImageData(px.emit, S, S), 0, 0);
       made = { absorb, emit };
       return made;
     };
@@ -845,8 +822,9 @@
   // Fills the volume clouds' sprite slots: those kept from an earlier visit at once, the rest built
   // in a worker (or, failing that, in short steps on the page's own thread), birth clouds first. Each
   // cloud appears as soon as its sprite is ready.
+  const volumeRoles = ['nova', 'dust', 'young', 'old', 'forming'];
   const growClouds = async (sprites, detail) => {
-    const roles = ['nova', 'dust', 'young', 'old', 'forming'];
+    const roles = volumeRoles;
     const counts = Object.fromEntries(roles.map((r) => [r, sprites[r].length]));
     const { seed, colors } = settings;
     const cache = await cloudCache(`${cloudCodeHash}|${seed}|${JSON.stringify(colors)}`, detail);
@@ -907,18 +885,10 @@
     });
   };
 
-  // The WebGL2 renderer: the whole galaxy on one canvas, so the browser has one surface to show
-  // instead of a stack of them. Each frame it draws:
-  // 1. the gas, in full, at half resolution: the glow, then every cloud far to near in one draw, each
-  //    dimming what is behind it and adding its own light, exactly as the canvas renderer blends them;
-  // 2. the stars, star-birth glows, lens flares and constellation lines, added up on a layer of their
-  //    own, as on the canvas renderer's top canvas;
-  // 3. the screen: the gas enlarged and sharpened in one step, the distant stars over it, the birth
-  //    clouds, the fade of the opening, and the stars' layer on top.
-  // Sprites are uploaded once, as they are built. Returns null where WebGL2 isn't available, or, unless
-  // forced, where the browser says it would be slow (drawn without a GPU).
-  const GL_DETAIL = 2;   // the clouds' resolution for WebGL, against the canvas renderer's
-  const GL_GAS_SCALE = 1; // the gas's resolution for WebGL, against the screen's
+  // WebGL draws the gas into a reusable framebuffer, sharpens it under the distant field,
+  // then draws birth clouds in depth order and adds stars directly to the output.
+  const GL_DETAIL = 1.5;   // the clouds' resolution for WebGL, against the canvas renderer's
+  const GL_GAS_SCALE = 0.7; // the gas's resolution for WebGL, against the screen's
   const GL_SIDE = 96 * 2 * GL_DETAIL; // the side of each gas sprite's layer in the texture array (the largest)
   const glRenderer = (el, force, layerCount) => {
     let gl = null;
@@ -1033,11 +1003,6 @@ void main() {
   vec4 f = texture(uField, vUv);
   o = vec4(c * (1.0 - f.a) + f.rgb, 1.0);
 }`;
-    const COPY_FS = `${head}
-uniform sampler2D uTex;
-in vec2 vUv;
-out vec4 o;
-void main() { o = texture(uTex, vUv); }`;
     const SOLID_FS = `${head}
 uniform vec4 uColor;
 out vec4 o;
@@ -1050,11 +1015,13 @@ void main() { o = uColor; }`;
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s));
       return s;
     };
-    const program = (vs, fs) => {
+    const program = (vertex, fragmentSource) => {
       const p = gl.createProgram();
-      gl.attachShader(p, shader(gl.VERTEX_SHADER, vs));
-      gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs));
+      const fragment = shader(gl.FRAGMENT_SHADER, fragmentSource);
+      gl.attachShader(p, vertex);
+      gl.attachShader(p, fragment);
       gl.linkProgram(p);
+      gl.deleteShader(fragment);
       if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
       const u = {};
       const count = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) || 0;
@@ -1074,15 +1041,19 @@ void main() { o = uColor; }`;
     // Everything on the GPU, made again if the browser takes the context away and gives it back.
     let res = null;
     const build = () => {
+      const quad = shader(gl.VERTEX_SHADER, QUAD_VS);
+      const line = shader(gl.VERTEX_SHADER, LINE_VS);
+      const full = shader(gl.VERTEX_SHADER, FULL_VS);
       const r = {
-        gas: program(QUAD_VS, GAS_FS), sprite: program(QUAD_VS, SPRITE_FS), line: program(LINE_VS, LINE_FS),
-        glow: program(FULL_VS, GLOW_FS), compose: program(FULL_VS, COMPOSE_FS),
-        copy: program(FULL_VS, COPY_FS), solid: program(FULL_VS, SOLID_FS),
+        gas: program(quad, GAS_FS), sprite: program(quad, SPRITE_FS), line: program(line, LINE_FS),
+        glow: program(full, GLOW_FS), compose: program(full, COMPOSE_FS),
+        solid: program(full, SOLID_FS),
         // Half floats for the gas where the browser can draw to them, so its faint gradients don't band.
         float: Boolean(gl.getExtension('EXT_color_buffer_float')),
-        textures: new Map(), layers: new Map(), mips: false, capacity: 0,
-        gasTarget: null, overlay: null, field: null,
+        textures: new Map(), layers: new Map(), mips: false,
+        gasTarget: null, field: null,
       };
+      [quad, line, full].forEach((vertex) => gl.deleteShader(vertex));
       r.vao = gl.createVertexArray();
       gl.bindVertexArray(r.vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -1188,15 +1159,14 @@ void main() { o = uColor; }`;
     };
 
     // This frame's instances, 16 numbers each, in groups that share a texture.
-    const groups = () => ({ map: new Map() });
-    const frame = { gas: [], gasN: 0, sprites: groups(), lines: [], linesN: 0 };
+    const sprites = new Map();
     // Birth clouds are laid over each other, so they keep the scene's order: a run per stretch of
     // the same sprite.
     const novaRuns = []; let novaRunN = 0;
     let all = new Float32Array(16 * 1024);
     const group = (g, key) => {
-      let list = g.map.get(key);
-      if (!list) { list = { data: [], n: 0 }; g.map.set(key, list); }
+      let list = g.get(key);
+      if (!list) { list = { data: [], n: 0 }; g.set(key, list); }
       return list;
     };
     const put = (list, a, b, c, d, e, f, g, h, i, j, k, l, m, n2, o, p) => {
@@ -1205,8 +1175,8 @@ void main() { o = uColor; }`;
       x[at + 8] = i; x[at + 9] = j; x[at + 10] = k; x[at + 11] = l; x[at + 12] = m; x[at + 13] = n2; x[at + 14] = o; x[at + 15] = p;
       list.n += 1;
     };
-    const gasList = { data: frame.gas, n: 0 };
-    const lineList = { data: frame.lines, n: 0 };
+    const gasList = { data: [], n: 0 };
+    const lineList = { data: [], n: 0 };
 
     let size = { w: 1, h: 1, scale: NEBULA_SCALE };
     let fieldSource = null;
@@ -1220,12 +1190,18 @@ void main() { o = uColor; }`;
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       fieldDirty = false;
     };
+    const flush = () => {
+      uploadField();
+      if (!res.mips) return;
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array);
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+      res.mips = false;
+    };
     const fit = () => {
       if (!res) return;
       sizeCanvas(el, size.w, size.h);
       const gw = Math.max(1, Math.round(size.w * size.scale)); const gh = Math.max(1, Math.round(size.h * size.scale));
       if (!res.gasTarget || res.gasTarget.w !== gw || res.gasTarget.h !== gh) { drop(res.gasTarget); res.gasTarget = target(gw, gh, res.float); }
-      if (!res.overlay || res.overlay.w !== size.w || res.overlay.h !== size.h) { drop(res.overlay); res.overlay = target(size.w, size.h, false); }
     };
 
     try {
@@ -1242,22 +1218,17 @@ void main() { o = uColor; }`;
       // The canvas's size in device pixels, and the gas's share of it.
       size(w, h, scale) { size = { w, h, scale }; fit(); },
       scale(scale) { if (scale !== size.scale) { size = { ...size, scale }; fit(); } },
+      gasDue(now) { return now - (res?.gasTarget?.drawnAt ?? -Infinity) >= 100; },
       // The still distant stars, from their canvas.
-      field(source) { fieldSource = source; fieldDirty = true; },
-      // Packs and uploads a cloud ahead of its first draw (layer < 0: a birth cloud). True if it did.
+      field(source) { fieldSource = source; fieldDirty = true; if (res?.gasTarget) res.gasTarget.drawnAt = -Infinity; },
+      // Packs and uploads a cloud ahead of its first draw (layer < 0: a birth cloud).
       prepare(sprite, layer) {
-        if (!res) return false;
-        if (layer >= 0) { if (res.layers.has(sprite)) return false; layerOf(sprite, layer); return true; }
-        if (sprite.glNova && res.textures.has(sprite.glNova)) return false;
-        texture(novaPixels(sprite));
-        return true;
+        if (!res) return;
+        if (layer >= 0) layerOf(sprite, layer);
+        else texture(novaPixels(sprite));
       },
       // The uploads so far finished: the distant stars, and the texture array's smaller sizes.
-      flush() {
-        if (!res) return;
-        uploadField();
-        if (res.mips) { gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); res.mips = false; }
-      },
+      flush() { if (res) flush(); },
       cloud(sprite, layer, x, y, ax, ay, bx, by, alpha, shade) {
         if (!res) return;
         const at = layerOf(sprite, layer);
@@ -1275,19 +1246,18 @@ void main() { o = uColor; }`;
       },
       sprite(source, x, y, ax, ay, bx, by, alpha) {
         if (!res || alpha <= 0) return;
-        put(group(frame.sprites, source), x, y, ax, ay, bx, by, 1, 0, alpha, 0, 0, 0, 0, 0, 0, 0);
+        put(group(sprites, source), x, y, ax, ay, bx, by, 1, 0, alpha, 0, 0, 0, 0, 0, 0, 0);
       },
       line(x0, y0, x1, y1, from, fromAlpha, to, toAlpha, mid, alpha) {
         if (!res) return;
         put(lineList, x0, y0, x1, y1, from[0], from[1], from[2], fromAlpha, to[0], to[1], to[2], toAlpha, mid, alpha, 0, 0);
       },
       // Draws the frame: w × h is the view in CSS pixels, core the gas's core there.
-      render(w, h, core, glow, sharpen, galaxy) {
+      render(w, h, core, glow, sharpen, galaxy, now, updateGas) {
         const runs = novaRuns.slice(0, novaRunN); novaRunN = 0;
-        const lists = [gasList, ...runs, ...frame.sprites.map.values(), lineList];
+        const lists = [gasList, ...runs, ...sprites.values(), lineList];
         if (!res) { lists.forEach((l) => { l.n = 0; }); return; }
-        uploadField();
-        if (res.mips) { gl.bindTexture(gl.TEXTURE_2D_ARRAY, res.array); gl.generateMipmap(gl.TEXTURE_2D_ARRAY); res.mips = false; }
+        flush();
         // Every instance of the frame in one upload; each group remembers where it starts.
         const total = lists.reduce((n, l) => n + l.n, 0);
         if (all.length < (total + 1) * 16) all = new Float32Array((total + 1) * 32);
@@ -1312,33 +1282,26 @@ void main() { o = uColor; }`;
           from(l.start);
           gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, l.n);
         };
-        const full = (prog) => { gl.useProgram(prog.p); from(0); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); };
+        const full = () => gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-        // 1. The gas.
         const g = res.gasTarget;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, g.fb);
-        gl.viewport(0, 0, g.w, g.h);
-        gl.disable(gl.BLEND);
-        gl.useProgram(res.glow.p);
-        gl.uniform3f(res.glow.u.uGlow, glow[0], glow[1], glow[2]);
-        gl.uniform2f(res.glow.u.uCore, (core[0] / w) * g.w, (core[1] / h) * g.h);
-        gl.uniform1f(res.glow.u.uReach, Math.max(g.w, g.h) * 0.75);
-        gl.uniform1f(res.glow.u.uHeight, g.h);
-        full(res.glow);
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        quads(res.gas, gasList, res.array, gl.TEXTURE_2D_ARRAY);
+        if (updateGas) {
+          g.drawnAt = now;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, g.fb);
+          gl.viewport(0, 0, g.w, g.h);
+          gl.disable(gl.BLEND);
+          gl.useProgram(res.glow.p);
+          gl.uniform3f(res.glow.u.uGlow, glow[0], glow[1], glow[2]);
+          gl.uniform2f(res.glow.u.uCore, (core[0] / w) * g.w, (core[1] / h) * g.h);
+          gl.uniform1f(res.glow.u.uReach, Math.max(g.w, g.h) * 0.75);
+          gl.uniform1f(res.glow.u.uHeight, g.h);
+          full();
+          gl.enable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          quads(res.gas, gasList, res.array, gl.TEXTURE_2D_ARRAY);
+        }
 
-        // 2. The stars' layer, added up.
-        gl.bindFramebuffer(gl.FRAMEBUFFER, res.overlay.fb);
-        gl.viewport(0, 0, size.w, size.h);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.blendFunc(gl.ONE, gl.ONE);
-        frame.sprites.map.forEach((l, source) => quads(res.sprite, l, texture(source)));
-        quads(res.line, lineList, null);
-
-        // 3. The screen.
+        // Compose the gas, field and birth clouds directly into the output.
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
         gl.viewport(0, 0, size.w, size.h);
         gl.disable(gl.BLEND);
@@ -1348,19 +1311,18 @@ void main() { o = uColor; }`;
         gl.activeTexture(gl.TEXTURE0);
         gl.uniform2f(res.compose.u.uTexel, 1 / g.w, 1 / g.h);
         gl.uniform1f(res.compose.u.uAmount, sharpen);
-        full(res.compose);
+        full();
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         runs.forEach((l) => quads(res.sprite, l, texture(l.source)));
         if (galaxy < 1) {
           gl.useProgram(res.solid.p);
           gl.uniform4f(res.solid.u.uColor, 0, 0, 0, 1 - galaxy);
-          full(res.solid);
+          full();
         }
-        gl.useProgram(res.copy.p);
-        gl.bindTexture(gl.TEXTURE_2D, res.overlay.tex);
-        gl.uniform1i(res.copy.u.uTex, 0);
-        full(res.copy);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        sprites.forEach((l, source) => quads(res.sprite, l, texture(source)));
+        quads(res.line, lineList, null);
         lists.forEach((l) => { l.n = 0; });
       },
       // Lets go of the GPU, for a galaxy taken off the page.
@@ -1378,8 +1340,7 @@ void main() { o = uColor; }`;
     const view = layer.querySelector('canvas.constellation');
     const gas = layer.querySelector('canvas.constellation-gas');
     const field = layer.querySelector('canvas.constellation-field');
-    const near = layer.querySelector('canvas.constellation-near');
-    if (!view || !gas || !field || !near) return;
+    if (!view || !gas || !field) return;
     if (!scene) scene = buildScene();
     const ctx = view.getContext('2d');
     // WebGL2 where it runs well (or wherever it runs, if the site asks for it); otherwise the canvases
@@ -1393,8 +1354,7 @@ void main() { o = uColor; }`;
       gpu = glRenderer(surface, settings.renderer === 'webgl', layerCount);
       if (gpu) view.before(surface);
     }
-    // The clouds are built once for the page; with WebGL at twice the resolution, as its gas is drawn
-    // at full resolution rather than half.
+    // Build the cloud sprites once per page at the active renderer’s detail.
     if (!scene.ready) scene.ready = growClouds(scene.sprites, gpu ? GL_DETAIL : 1);
     let galaxyAlpha = 0;
     let viewHidden = false;
@@ -1428,12 +1388,11 @@ void main() { o = uColor; }`;
       stack();
       fadeFrom = frame; spareFrom = null;
     };
-    const nebula = canvas(1, 1);
-    const nctx = nebula.getContext('2d');
-    // The gas, copied to the gas canvas's size, then sharpened, in a worker where the page allows
-    // one, so the drawing never waits for it; otherwise a band of rows each frame.
-    const big = canvas(1, 1);
-    const bctx = big.getContext('2d', { willReadFrequently: true });
+    const offscreen = !gpu && typeof OffscreenCanvas === 'function' && new OffscreenCanvas(1, 1);
+    const nctx = offscreen && offscreen.getContext('2d') || canvas(1, 1).getContext('2d');
+    const nebula = nctx.canvas;
+    // Transfer each completed gas redraw to the sharpen worker. When unavailable,
+    // keep its pixels on the page and process a band of rows per frame.
     let ready = null; let soft = null; let softLuma = null; let sharpRow = 0; let busy = false;
     let sizeRevision = 0; let sharpenRevision = 0;
     // Only the canvas renderer sharpens on the CPU.
@@ -1451,15 +1410,18 @@ void main() { o = uColor; }`;
     const sharpenGas = () => {
       // A worker still busy with the last one would drop this, so don't read the gas back for it.
       if (!workerFailed && busy) return;
-      const w = big.width; const h = big.height;
-      bctx.drawImage(nebula, 0, 0, w, h);
-      const image = bctx.getImageData(0, 0, w, h);
+      const w = nebula.width; const h = nebula.height;
       if (!workerFailed) {
-        busy = true;
-        sharpenRevision = sizeRevision;
-        worker.postMessage({ data: image.data.buffer, w, h, amount: SHARPEN }, [image.data.buffer]);
+        let pixels;
+        try {
+          pixels = nebula.transferToImageBitmap ? nebula.transferToImageBitmap() : nctx.getImageData(0, 0, w, h).data.buffer;
+          worker.postMessage({ pixels, w, h, amount: SHARPEN }, [pixels]);
+          busy = true;
+          sharpenRevision = sizeRevision;
+        } catch (e) { pixels?.close?.(); workerFailed = true; }
       } else {
-        soft = image; softLuma = brightness(image.data, w, h); sharpRow = 0;
+        soft = nctx.getImageData(0, 0, w, h);
+        softLuma = brightness(soft.data, w, h); sharpRow = 0;
       }
     };
     const sharpenRows = (count) => {
@@ -1488,15 +1450,11 @@ void main() { o = uColor; }`;
       // With WebGL the top canvas only shows the opening, and lets go of its pixels once it is over.
       if (!viewHidden) sizeCanvas(view, dw, dh);
       if (!gpu) {
-        sizeCanvas(nebula, Math.max(1, Math.round(dw * NEBULA_SCALE)), Math.max(1, Math.round(dh * NEBULA_SCALE)));
-        const gw = Math.max(1, Math.round(dw * GAS_SCALE)); const gh = Math.max(1, Math.round(dh * GAS_SCALE));
-        sizeCanvas(big, gw, gh);
-        gasCanvases.forEach((c) => sizeCanvas(c, gw, gh));
+        [nebula, ...gasCanvases].forEach((c) => sizeScaled(c, dw, dh, NEBULA_SCALE));
       }
       soft = null; ready = null;
       focal = Math.max(width, height) * 0.6 * CAMERA;
       sizeCanvas(field, dw, dh);
-      sizeCanvas(near, dw, dh);
       fctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       fctx.clearRect(0, 0, width, height);
       scene.field.forEach((s) => {
@@ -1516,11 +1474,12 @@ void main() { o = uColor; }`;
     };
 
     const redrawAll = () => {
-      // WebGL draws the whole gas every frame anyway.
+      // WebGL owns its gas framebuffer.
       if (gpu || width < 1 || height < 1) return;
       const t = (performance.now() - begun) / 1000;
-      for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part);
+      drawNebula(t, 0, true);
       [lower, upper].forEach((c) => gctx2(c).drawImage(nebula, 0, 0, c.width, c.height));
+      sharpenGas();
       fadeFrom = -Infinity; spareFrom = null; ready = null;
       setOpacity(upper, (NEBULA_EVERY - 0.5) / NEBULA_EVERY);
       drawNear(t);
@@ -1531,23 +1490,28 @@ void main() { o = uColor; }`;
     // During the burst (burst < 1) everything flies out from the core to its place, swirling a little,
     // the inner parts settling first.
     let burst = 1;
+    let cameraTime = NaN;
+    let breath; let camX; let camY;
     const project = (r, a, y, t) => {
+      if (cameraTime !== t) {
+        cameraTime = t;
+        breath = 1 + 0.04 * Math.sin((2 * Math.PI * t) / BREATHE_SECONDS);
+        camX = DRIFT * Math.sin((2 * Math.PI * t) / 97);
+        camY = DRIFT * 0.7 * Math.sin((2 * Math.PI * t) / 131 + 1);
+      }
       let grow = 1;
       if (burst < 1) {
         const f = 1 - (1 - clamp((burst - 0.3 * Math.min(1, r / 1.2)) / 0.7)) ** 3;
         a -= (1 - f) * 1.4; r *= f; y *= f; grow = 0.3 + 0.7 * f;
       }
-      const breathe = 1 + 0.04 * Math.sin((2 * Math.PI * t) / BREATHE_SECONDS);
       const angle = a + (TURN / (0.3 + r)) * t;
-      const x = r * breathe * Math.cos(angle);
-      const z = r * breathe * Math.sin(angle);
-      const ty = y * Math.cos(TILT) - z * Math.sin(TILT);
-      const tz = y * Math.sin(TILT) + z * Math.cos(TILT);
+      const x = r * breath * Math.cos(angle);
+      const z = r * breath * Math.sin(angle);
+      const ty = y * COS_TILT - z * SIN_TILT;
+      const tz = y * SIN_TILT + z * COS_TILT;
       const depth = CAMERA - tz;
       if (depth < 0.2) return null;
       const scale = focal / depth;
-      const camX = DRIFT * Math.sin((2 * Math.PI * t) / 97);
-      const camY = DRIFT * 0.7 * Math.sin((2 * Math.PI * t) / 131 + 1);
       return [width / 2 + (x - camX) * scale, height / 2 - (ty - camY) * scale, scale * grow];
     };
 
@@ -1558,43 +1522,43 @@ void main() { o = uColor; }`;
       return p[0] + reach >= 0 && p[0] - reach <= width && p[1] + reach >= 0 && p[1] - reach <= height;
     };
 
-    // One sixth of a gas redraw: the first part clears, lays the glow and sorts the clouds far to
-    // near, so each dims only what lies behind it; the last part shows the result.
-    let gasTime = 0;
+    const projectClouds = (t) => {
+      const order = [];
+      scene.clouds.forEach((c) => {
+        const p = project(c.r, c.a, c.y, t);
+        if (p && reaches(p, c.size * p[2] * 2)) order.push({ c, p, key: c.haze ? 0 : p[2] });
+      });
+      order.sort((x, y) => x.key - y.key);
+      return order;
+    };
+    const facing = (dx, dy, scale = 1) => {
+      const length = Math.sqrt(dx * dx + dy * dy);
+      return length ? [dx / length * scale, dy / length * scale] : [scale, 0];
+    };
+    const cloudNearness = (scale) => clamp((focal / scale - 1.15) / 0.45);
     let order = [];
     let gasCore = [0, 0];
+    // Draw one slice of the Canvas gas pass, starting with the core glow.
     const drawNebula = (t, part, direct = false) => {
       const w = nebula.width; const h = nebula.height; const k = w / width;
       if (part === 0) {
-        gasTime = t;
         gasCore = project(0, 0, 0, t);
-        order = [];
-        scene.clouds.forEach((c) => {
-          const p = project(c.r, c.a, c.y, t);
-          if (p && reaches(p, c.size * p[2] * 2)) order.push({ c, p, key: c.haze ? 0 : p[2] });
-        });
-        order.sort((x, y) => x.key - y.key);
+        order = projectClouds(t);
+        nctx.globalCompositeOperation = 'source-over';
+        nctx.fillStyle = '#000';
+        nctx.fillRect(0, 0, w, h);
+        const gx = gasCore[0] * k; const gy = gasCore[1] * k;
+        const grad = nctx.createRadialGradient(gx, gy, 0, gx, gy, Math.max(w, h) * 0.75);
+        grad.addColorStop(0, `rgba(${glow[0]},${glow[1]},${glow[2]},1)`);
+        grad.addColorStop(1, `rgba(${glow[0]},${glow[1]},${glow[2]},0)`);
+        nctx.fillStyle = grad;
+        nctx.fillRect(0, 0, w, h);
       }
-      const from = Math.floor((order.length * part) / NEBULA_EVERY);
-      const to = Math.floor((order.length * (part + 1)) / NEBULA_EVERY);
-      if (part > 0) {
-        drawClouds(from, to, k);
-        if (part === NEBULA_EVERY - 1 && !direct) {
-          // This redraw is done: sharpen it (it goes to the spare canvas once it is ready).
-          sharpenGas();
-        }
-        return;
+      if (direct) drawClouds(0, order.length, k);
+      else {
+        drawClouds(Math.floor(order.length * part / NEBULA_EVERY), Math.floor(order.length * (part + 1) / NEBULA_EVERY), k);
+        if (part === NEBULA_EVERY - 1) sharpenGas();
       }
-      nctx.globalCompositeOperation = 'source-over';
-      nctx.fillStyle = '#000';
-      nctx.fillRect(0, 0, w, h);
-      const gx = gasCore[0] * k; const gy = gasCore[1] * k;
-      const grad = nctx.createRadialGradient(gx, gy, 0, gx, gy, Math.max(w, h) * 0.75);
-      grad.addColorStop(0, `rgba(${glow[0]},${glow[1]},${glow[2]},1)`);
-      grad.addColorStop(1, `rgba(${glow[0]},${glow[1]},${glow[2]},0)`);
-      nctx.fillStyle = grad;
-      nctx.fillRect(0, 0, w, h);
-      drawClouds(from, to, k);
     };
 
     // A volume cloud is turned so the side its light comes from faces the bright core.
@@ -1602,7 +1566,7 @@ void main() { o = uColor; }`;
       // A cloud whose sprite has just been built fades in.
       const fresh = clamp((performance.now() - sprite.born) / 1500);
       alpha *= fresh; shade *= fresh;
-      const turn = Math.atan2(core[1] - y / scale, core[0] - x / scale);
+      const [cos, sin] = facing(core[0] - x / scale, core[1] - y / scale);
       // While the clouds fly, one drawn much smaller than its sprite is drawn from a half-size copy,
       // which costs far less.
       if (burst < 1 && s < sprite.absorb.width * 0.6) {
@@ -1613,9 +1577,8 @@ void main() { o = uColor; }`;
           emit.getContext('2d').drawImage(sprite.emit, 0, 0, h, h);
           sprite.half = { absorb, emit };
         }
-        sprite = { absorb: sprite.half.absorb, emit: sprite.half.emit };
+        sprite = sprite.half;
       }
-      const cos = Math.cos(turn); const sin = Math.sin(turn);
       g.setTransform(cos, sin, -sin * flip, cos * flip, x, y);
       g.globalCompositeOperation = 'source-over';
       g.globalAlpha = shade;
@@ -1630,7 +1593,7 @@ void main() { o = uColor; }`;
         const { c, p } = order[i];
         const s = c.size * p[2] * 2 * k;
         // Clouds the camera is passing through fade away, rather than filling the view with a blur.
-        const near = clamp((focal / p[2] - 1.15) / 0.45);
+        const near = cloudNearness(p[2]);
         if (near <= 0) continue;
         const sprite = scene.sprites[c.role][c.pick];
         if (!sprite) continue;
@@ -1647,21 +1610,15 @@ void main() { o = uColor; }`;
       nctx.globalCompositeOperation = 'lighter';
     };
 
-    // Birth clouds, at full resolution so their fronts stay sharp, on their own canvas. They move by
-    // less than a pixel in the time the gas takes to redraw, so they are redrawn only as often.
-    // The birth clouds are elements of their own over the near canvas, each holding its sprite drawn
-    // once, moved every frame by a CSS transform alone. Nothing is repainted to move them, so they glide
-    // at the full frame rate for next to nothing.
+    // Canvas birth clouds use prerendered sprites moved by CSS transforms.
     const novaBox = document.createElement('div');
     novaBox.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none';
-    near.after(novaBox);
+    field.after(novaBox);
     // With WebGL the canvases and birth clouds above are left out; the field canvas is only drawn on,
     // then handed to WebGL.
-    if (gpu) [gasBox, field, near, novaBox].forEach((el) => { el.style.display = 'none'; });
+    if (gpu) [gasBox, field, novaBox].forEach((el) => { el.style.display = 'none'; });
     const novaShown = new Map();
-    const drawNear = (t) => {
-      if (gpu) return;
-      const core = project(0, 0, 0, t);
+    const drawNear = (t, core = project(0, 0, 0, t), now = performance.now()) => {
       scene.novas.forEach((n) => {
         const sprite = scene.sprites.nova[n.pick];
         const p = sprite ? project(n.r, n.a, n.y, t) : null;
@@ -1669,6 +1626,12 @@ void main() { o = uColor; }`;
         const s = p ? n.size * p[2] * 2 : 0;
         if (!p || !reaches(p, s)) {
           if (shown && shown.visible) { shown.el.style.visibility = 'hidden'; shown.visible = false; }
+          return;
+        }
+        const alpha = n.alpha * clamp((now - sprite.born) / 1500);
+        if (gpu) {
+          const [cos, sin] = facing(core[0] - p[0], core[1] - p[1], s / 2);
+          gpu.nova(sprite, p[0], p[1], cos, sin, -sin * n.flip, cos * n.flip, alpha);
           return;
         }
         if (!shown || shown.sprite !== sprite) {
@@ -1684,14 +1647,12 @@ void main() { o = uColor; }`;
           shown = { el, sprite, S, visible: true, opacity: '' };
           novaShown.set(n, shown);
         }
-        // Turned to face the core, flipped and scaled about its centre, which sits on the projected point.
-        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
-        const k = s / shown.S; const cos = Math.cos(turn) * k; const sin = Math.sin(turn) * k;
+        const [cos, sin] = facing(core[0] - p[0], core[1] - p[1], s / shown.S);
         const a = cos; const b = sin; const c = -sin * n.flip; const d = cos * n.flip;
         const half = shown.S / 2;
         shown.el.style.transform = `matrix(${a},${b},${c},${d},${p[0] - (a + c) * half},${p[1] - (b + d) * half})`;
         // A birth cloud whose sprite has just been built fades in.
-        const opacity = String(Math.round(n.alpha * clamp((performance.now() - sprite.born) / 1500) * 1000) / 1000);
+        const opacity = String(Math.round(alpha * 1000) / 1000);
         if (opacity !== shown.opacity) { shown.el.style.opacity = opacity; shown.opacity = opacity; }
         if (!shown.visible) { shown.el.style.visibility = ''; shown.visible = true; }
       });
@@ -1706,9 +1667,9 @@ void main() { o = uColor; }`;
       const add = (sprite, p, size, flip, shade) => {
         if (!sprite || !sprite.cover || shade <= 0.01) return;
         const s = size * p[2] * 2;
-        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
+        const [cos, sin] = facing(core[0] - p[0], core[1] - p[1]);
         covers.push({
-          x: p[0], y: p[1], s, reach: s * 0.71, depth: p[2], cos: Math.cos(turn), sin: Math.sin(turn), flip,
+          x: p[0], y: p[1], s, reach: s * 0.71, depth: p[2], cos, sin, flip,
           cover: sprite.cover, N: sprite.N, shade: shade * clamp((now - sprite.born) / 1500),
         });
       };
@@ -1716,7 +1677,7 @@ void main() { o = uColor; }`;
         if (c.haze) return;
         const p = project(c.r, c.a, c.y, t);
         if (!p) return;
-        add(scene.sprites[c.role][c.pick], p, c.size, c.flip, c.shade * clamp((focal / p[2] - 1.15) / 0.45));
+        add(scene.sprites[c.role][c.pick], p, c.size, c.flip, c.shade * cloudNearness(p[2]));
       });
       scene.novas.forEach((n) => {
         const p = project(n.r, n.a, n.y, t);
@@ -1772,7 +1733,7 @@ void main() { o = uColor; }`;
     // collapses to a point, and the galaxy bursts out of it. With reduced motion the galaxy fades in.
     const still = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     const collapseMs = still ? 0 : COLLAPSE_MS; const burstMs = still ? 1000 : BURST_MS;
-    const galaxy = [gasBox, field, near, novaBox];
+    const galaxy = [gasBox, field, novaBox];
     let loadedAt = null; let collapseAt = null; let opened = false;
     Promise.race([scene.ready, new Promise((resolve) => { setTimeout(resolve, HOLD_MAX_MS); })])
       .then(() => { loadedAt = performance.now(); });
@@ -1780,12 +1741,15 @@ void main() { o = uColor; }`;
     // galaxy shows at once, and the clouds are drawn in full the moment they are ready.
     const returning = openingPlayed;
     let marked = returning;
+    const revealClouds = () => {
+      for (const role of volumeRoles) for (const sprite of scene.sprites[role]) {
+        if (sprite) sprite.born = -Infinity;
+      }
+    };
     if (returning) {
       collapseAt = -Infinity;
       scene.ready.then(() => {
-        ['old', 'young', 'forming', 'dust', 'nova'].forEach((role) => scene.sprites[role].forEach((s) => {
-          if (s) s.born = -Infinity;
-        }));
+        revealClouds();
         if (width >= 1 && height >= 1) redrawAll();
       });
     }
@@ -1917,7 +1881,8 @@ void main() { o = uColor; }`;
     };
     galaxy.forEach((el) => { el.style.opacity = '0'; });
 
-    const rgba = (hex, a) => { const [r, g, b] = rgb(hex); return `rgba(${r},${g},${b},${a})`; };
+    const spectral = SPECTRAL.map(([hex]) => rgb(hex));
+    const rgba = (type, alpha) => `rgba(${spectral[type]},${alpha})`;
     // The middle of each constellation line, so a line passing behind a cloud dims there too.
     const middle = (a, b) => {
       const x = (a.r * Math.cos(a.a) + b.r * Math.cos(b.a)) / 2;
@@ -1930,15 +1895,9 @@ void main() { o = uColor; }`;
 
     // WebGL: the whole gas at time t, far to near, as drawNebula lays it down in parts.
     const gasGL = (t, core, now) => {
-      const order = [];
-      scene.clouds.forEach((c) => {
-        const p = project(c.r, c.a, c.y, t);
-        if (p && reaches(p, c.size * p[2] * 2)) order.push({ c, p, key: c.haze ? 0 : p[2] });
-      });
-      order.sort((x, y) => x.key - y.key);
-      order.forEach(({ c, p }) => {
+      projectClouds(t).forEach(({ c, p }) => {
         const h = c.size * p[2];
-        const near = clamp((focal / p[2] - 1.15) / 0.45);
+        const near = cloudNearness(p[2]);
         if (near <= 0) return;
         const sprite = scene.sprites[c.role][c.pick];
         if (!sprite) return;
@@ -1949,30 +1908,26 @@ void main() { o = uColor; }`;
         }
         // Turned so its lit side faces the core, and faded in when its sprite has just been built.
         const fresh = clamp((now - sprite.born) / 1500);
-        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
-        const cos = Math.cos(turn) * h; const sin = Math.sin(turn) * h;
+        const [cos, sin] = facing(core[0] - p[0], core[1] - p[1], h);
         gpu.cloud(sprite, layerIndex, p[0], p[1], cos, sin, -sin * c.flip, cos * c.flip, c.alpha * near * fresh, c.shade * near * fresh);
       });
     };
 
-    // WebGL: the birth clouds, as drawNear places them.
-    const novasGL = (t, core, now) => {
-      scene.novas.forEach((n) => {
-        const sprite = scene.sprites.nova[n.pick];
-        const p = sprite ? project(n.r, n.a, n.y, t) : null;
-        if (!p || !reaches(p, n.size * p[2] * 2)) return;
-        const h = n.size * p[2];
-        const turn = Math.atan2(core[1] - p[1], core[0] - p[0]);
-        const cos = Math.cos(turn) * h; const sin = Math.sin(turn) * h;
-        gpu.nova(sprite, p[0], p[1], cos, sin, -sin * n.flip, cos * n.flip, n.alpha * clamp((now - sprite.born) / 1500));
-      });
-    };
-
-    // WebGL: the star-birth glows, stars, lens flares and the constellation near the pointer, as the
-    // canvas renderer draws them in draw().
+    // Both backends share projection, twinkle, flare and pointer selection.
+    const starSize = (s) => s.size * Math.max(2, Math.min(7, s.scale / 140));
+    const starSprite = gpu
+      ? (sprite, x, y, h, alpha) => gpu.sprite(sprite, x, y, h, 0, 0, h, alpha)
+      : (sprite, x, y, h, alpha) => {
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(sprite, x - h, y - h, h * 2, h * 2);
+      };
     const glowGL = glow.map((v) => v / 255);
-    const spectralRgb = SPECTRAL.map(([hex]) => rgb(hex).map((v) => v / 255));
-    const starsGL = (t, b, bright, now) => {
+    const spectralRgb = spectral.map(color => color.map(v => v / 255));
+    const drawStars = (t, b, bright, now) => {
+      if (!gpu) {
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.lineWidth = 1;
+      }
       scene.births.forEach((bi) => {
         const p = project(bi.r, bi.a, bi.y, t);
         const behind = seen(bi);
@@ -1984,7 +1939,7 @@ void main() { o = uColor; }`;
           else if (phase < 10) flare = Math.exp(-(phase - 1.5) / 2);
         }
         const h = (bi.size * p[2] * (1 + flare * 1.5)) / 2;
-        gpu.sprite(scene.sprites.birth, p[0], p[1], h, 0, 0, h, Math.min(1, 0.3 + flare * 0.7) * behind * bright);
+        starSprite(scene.sprites.birth, p[0], p[1], h, Math.min(1, 0.3 + flare * 0.7) * behind * bright);
       });
       scene.stars.forEach((s) => {
         const p = project(s.r, s.a, s.y, t);
@@ -1992,9 +1947,10 @@ void main() { o = uColor; }`;
         s.shown = Boolean(p);
         if (!p) return;
         [s.sx, s.sy, s.scale] = p;
-        const size = s.size * Math.max(2, Math.min(7, p[2] / 140));
+        const size = starSize(s);
+        if (!reaches(p, size * (s.spike ? 7 : 1))) return;
         const alpha = (0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate)) * behind * bright;
-        gpu.sprite(scene.sprites.stars[s.type], s.sx, s.sy, size / 2, 0, 0, size / 2, alpha);
+        starSprite(scene.sprites.stars[s.type], s.sx, s.sy, size / 2, alpha);
         if (s.spike) {
           const turned = s.a + (TURN / (0.3 + s.r)) * t;
           const swell = 0.5 + 0.5 * Math.sin(2 * turned + s.twinkle);
@@ -2002,18 +1958,26 @@ void main() { o = uColor; }`;
           const [across, up] = scene.sprites.spikes[s.type];
           const cos = Math.cos(turned); const sin = Math.sin(turned);
           const flare = alpha * (0.25 + 0.25 * swell);
-          gpu.sprite(across, s.sx, s.sy, cos * reach, sin * reach, -sin * 1.5, cos * 1.5, flare);
-          gpu.sprite(up, s.sx, s.sy, cos * 1.5, sin * 1.5, -sin * reach, cos * reach, flare);
+          if (gpu) {
+            gpu.sprite(across, s.sx, s.sy, cos * reach, sin * reach, -sin * 1.5, cos * 1.5, flare);
+            gpu.sprite(up, s.sx, s.sy, cos * 1.5, sin * 1.5, -sin * reach, cos * reach, flare);
+          } else {
+            ctx.globalAlpha = flare;
+            ctx.setTransform(cos * ratio, sin * ratio, -sin * ratio, cos * ratio, s.sx * ratio, s.sy * ratio);
+            ctx.drawImage(across, -reach, -1.5, reach * 2, 3);
+            ctx.drawImage(up, -1.5, -reach, 3, reach * 2);
+            ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+          }
         }
       });
       const active = b >= 1 && now - pointer.at < POINTER_IDLE_MS;
-      let nearest = null; let nearestGap = HIGHLIGHT_PX;
+      let nearest = null; let nearestGap = HIGHLIGHT_PX ** 2;
       if (active) {
         scene.constellations.forEach((c) => {
           c.members.forEach((i) => {
             const s = scene.stars[i];
             if (!s.shown) return;
-            const d = Math.hypot(s.sx - pointer.x, s.sy - pointer.y);
+            const d = (s.sx - pointer.x) ** 2 + (s.sy - pointer.y) ** 2;
             if (d < nearestGap) { nearestGap = d; nearest = c; }
           });
         });
@@ -2025,13 +1989,26 @@ void main() { o = uColor; }`;
           const a = scene.stars[i]; const bs = scene.stars[j];
           if (!a.shown || !bs.shown) return;
           const midSeen = seen(c.mids[e]);
-          gpu.line(a.sx, a.sy, bs.sx, bs.sy, spectralRgb[a.type], a.seen, spectralRgb[bs.type], bs.seen, midSeen, c.level * 0.45);
+          if (gpu) {
+            gpu.line(a.sx, a.sy, bs.sx, bs.sy, spectralRgb[a.type], a.seen, spectralRgb[bs.type], bs.seen, midSeen, c.level * 0.45);
+          } else {
+            const line = ctx.createLinearGradient(a.sx, a.sy, bs.sx, bs.sy);
+            line.addColorStop(0, rgba(a.type, a.seen));
+            line.addColorStop(0.5, rgba(a.type, midSeen));
+            line.addColorStop(1, rgba(bs.type, bs.seen));
+            ctx.globalAlpha = c.level * 0.45;
+            ctx.strokeStyle = line;
+            ctx.beginPath();
+            ctx.moveTo(a.sx, a.sy);
+            ctx.lineTo(bs.sx, bs.sy);
+            ctx.stroke();
+          }
         });
         c.members.forEach((i) => {
           const s = scene.stars[i];
           if (!s.shown) return;
-          const h = (s.size * Math.max(2, Math.min(7, s.scale / 140)) * 3) / 2;
-          gpu.sprite(scene.sprites.stars[s.type], s.sx, s.sy, h, 0, 0, h, c.level * 0.6 * s.seen);
+          const h = (starSize(s) * 3) / 2;
+          starSprite(scene.sprites.stars[s.type], s.sx, s.sy, h, c.level * 0.6 * s.seen);
         });
       });
     };
@@ -2083,26 +2060,22 @@ void main() { o = uColor; }`;
       if (!opened) {
         // Everything built so far shows at once, with no clouds still fading in.
         opened = true;
-        ['old', 'young', 'forming', 'dust', 'nova'].forEach((role) => scene.sprites[role].forEach((s) => {
-          if (s) s.born = -Infinity;
-        }));
+        revealClouds();
         if (still) redrawAll();
         else {
           // While they fly the clouds are a blur of motion, so the gas is drawn at a lower resolution.
           burst = 0;
           if (gpu) gpu.scale(FLIGHT_SCALE);
-          else {
-            nebula.width = Math.max(1, Math.round(view.width * FLIGHT_SCALE));
-            nebula.height = Math.max(1, Math.round(view.height * FLIGHT_SCALE));
-          }
+          else sizeScaled(nebula, view.width, view.height, FLIGHT_SCALE);
         }
       }
       const b = clamp((since - collapseMs) / burstMs);
       if (b >= 1 && !marked) { marked = true; openingPlayed = true; }
       const flying = !still && b < 1;
       if (still) showGalaxy(b);
+      let updateGas = false;
       if (gpu) {
-        // WebGL draws the whole gas every frame, sharpened once the clouds have settled.
+        // Refresh gas on every burst frame and reuse its framebuffer during slow settled motion.
         if (flying) {
           burst = b;
           showGalaxy(1);
@@ -2112,13 +2085,14 @@ void main() { o = uColor; }`;
         }
         if (frame % NEAR_EVERY === 0) occlude(t);
         frame++;
-        gasGL(t, core, now);
-        novasGL(t, core, now);
+        updateGas = flying || gpu.gasDue(now);
+        if (updateGas) gasGL(t, core, now);
+        drawNear(t, core, now);
       } else if (flying) {
         // The clouds are on their way out: the whole gas is drawn every frame, unsharpened.
         burst = b;
         showGalaxy(1);
-        for (let part = 0; part < NEBULA_EVERY; part++) drawNebula(t, part, true);
+        drawNebula(t, 0, true);
         gctx2(lower).drawImage(nebula, 0, 0, lower.width, lower.height);
         setOpacity(upper, 0);
         drawNear(t);
@@ -2129,8 +2103,7 @@ void main() { o = uColor; }`;
         if (burst < 1) {
           // Settled: back to the steady redraw, and the vignette is gone for good.
           burst = 1; vignette = null;
-          nebula.width = Math.max(1, Math.round(view.width * NEBULA_SCALE));
-          nebula.height = Math.max(1, Math.round(view.height * NEBULA_SCALE));
+          sizeScaled(nebula, view.width, view.height, NEBULA_SCALE);
           redrawAll();
         }
         drawNear(t);
@@ -2151,105 +2124,18 @@ void main() { o = uColor; }`;
         // Half steps (0.5/24 to 23.5/24): at exactly 1 the browser composites the canvas another way,
         // which comes out a touch different, so that frame would flicker. Every frame is blended alike.
         setOpacity(upper, Math.min(frame - fadeFrom + 0.5, NEBULA_EVERY - 0.5) / NEBULA_EVERY);
-        sharpenRows(Math.ceil(big.height / (NEBULA_EVERY - 1)));
+        sharpenRows(Math.ceil(nebula.height / (NEBULA_EVERY - 1)));
         frame++;
       }
       const bright = still ? b : 1;
 
-      if (gpu) starsGL(t, b, bright, now);
-      else {
-        const R = ratio; const ox = 0; const oy = 0;
-        ctx.setTransform(R, 0, 0, R, ox, oy);
-        ctx.globalCompositeOperation = 'lighter';
-
-        // Star-birth regions: a steady glow; with Star Birth on, each also flares up now and then.
-        scene.births.forEach((bi) => {
-          const p = project(bi.r, bi.a, bi.y, t);
-          const behind = seen(bi);
-          if (!p) return;
-          let flare = 0;
-          if (settings.star_birth) {
-            const phase = (t + bi.offset) % bi.period;
-            if (phase < 1.5) flare = phase / 1.5;
-            else if (phase < 10) flare = Math.exp(-(phase - 1.5) / 2);
-          }
-          const s = bi.size * p[2] * (1 + flare * 1.5);
-          ctx.globalAlpha = Math.min(1, 0.3 + flare * 0.7) * behind * bright;
-          ctx.drawImage(scene.sprites.birth, p[0] - s / 2, p[1] - s / 2, s, s);
-        });
-
-        // Each star is dimmed by the clouds in front of it.
-        scene.stars.forEach((s) => {
-          const p = project(s.r, s.a, s.y, t);
-          const behind = seen(s);
-          s.shown = Boolean(p);
-          if (!p) return;
-          [s.sx, s.sy, s.scale] = p;
-          const size = s.size * Math.max(2, Math.min(7, p[2] / 140));
-          ctx.globalAlpha = (0.75 + 0.25 * Math.sin(s.twinkle + t * s.twinkleRate)) * behind * bright;
-          ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
-          if (s.spike) {
-            const turned = s.a + (TURN / (0.3 + s.r)) * t;
-            const swell = 0.5 + 0.5 * Math.sin(2 * turned + s.twinkle);
-            const reach = size * (4 + 3 * swell);
-            const [across, up] = scene.sprites.spikes[s.type];
-            const cos = Math.cos(turned) * R; const sin = Math.sin(turned) * R;
-            ctx.globalAlpha *= 0.25 + 0.25 * swell;
-            ctx.setTransform(cos, sin, -sin, cos, s.sx * R + ox, s.sy * R + oy);
-            ctx.drawImage(across, -reach / 2, -1.5, reach, 3);
-            ctx.drawImage(up, -1.5, -reach / 2, 3, reach);
-            ctx.setTransform(R, 0, 0, R, ox, oy);
-          }
-        });
-
-        // The constellation nearest the pointer fades in: its connecting lines and a glow on its stars.
-        const active = b >= 1 && now - pointer.at < POINTER_IDLE_MS;
-        let nearest = null; let nearestGap = HIGHLIGHT_PX;
-        if (active) {
-          scene.constellations.forEach((c) => {
-            c.members.forEach((i) => {
-              const s = scene.stars[i];
-              if (!s.shown) return;
-              const d = Math.hypot(s.sx - pointer.x, s.sy - pointer.y);
-              if (d < nearestGap) { nearestGap = d; nearest = c; }
-            });
-          });
-        }
-        ctx.lineWidth = 1;
-        scene.constellations.forEach((c) => {
-          c.level += ((c === nearest ? 1 : 0) - c.level) * 0.08;
-          if (c.level < 0.01) return;
-          c.edges.forEach(([i, j], e) => {
-            const a = scene.stars[i]; const bs = scene.stars[j];
-            if (!a.shown || !bs.shown) return;
-            const mid = c.mids[e];
-            const midSeen = seen(mid);
-            const line = ctx.createLinearGradient(a.sx, a.sy, bs.sx, bs.sy);
-            line.addColorStop(0, rgba(SPECTRAL[a.type][0], a.seen));
-            line.addColorStop(0.5, rgba(SPECTRAL[a.type][0], midSeen));
-            line.addColorStop(1, rgba(SPECTRAL[bs.type][0], bs.seen));
-            ctx.globalAlpha = c.level * 0.45;
-            ctx.strokeStyle = line;
-            ctx.beginPath();
-            ctx.moveTo(a.sx, a.sy);
-            ctx.lineTo(bs.sx, bs.sy);
-            ctx.stroke();
-          });
-          c.members.forEach((i) => {
-            const s = scene.stars[i];
-            if (!s.shown) return;
-            const size = s.size * Math.max(2, Math.min(7, s.scale / 140)) * 3;
-            ctx.globalAlpha = c.level * 0.6 * s.seen;
-            ctx.drawImage(scene.sprites.stars[s.type], s.sx - size / 2, s.sy - size / 2, size, size);
-          });
-        });
-      }
+      drawStars(t, b, bright, now);
 
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       if (flying) drawVignette(b, core);
       ctx.globalAlpha = 1;
       if (gpu) {
-        gpu.render(width, height, core, glowGL, flying ? 0 : SHARPEN, galaxyAlpha);
+        gpu.render(width, height, core, glowGL, flying ? 0 : SHARPEN, galaxyAlpha, now, updateGas);
         if (!flying && b >= 1 && !viewHidden) {
           // The opening is over: the top canvas is hidden and its pixels let go (a new size clears it).
           view.style.visibility = 'hidden';
@@ -2261,11 +2147,21 @@ void main() { o = uColor; }`;
 
     let stopped = false;
     let resizePending = true;
+    let animation = 0;
+    let idle = 0;
+    const schedule = () => {
+      if (stopped) return;
+      cancelAnimationFrame(animation);
+      clearTimeout(idle);
+      if (!layer.isConnected) { stop(); return; }
+      if (onScreen && !document.hidden) animation = requestAnimationFrame(loop);
+      else idle = setTimeout(schedule, 1000);
+    };
     const loop = (now) => {
       // A site that swaps pages in place may take the layer out; the galaxy then stops for good.
       if (!layer.isConnected) { stop(); return; }
-      requestAnimationFrame(loop);
-      if (!onScreen || document.hidden) return;
+      if (!onScreen || document.hidden) { schedule(); return; }
+      animation = requestAnimationFrame(loop);
       // Keep the old bitmap through layout and replace it in the same animation frame as the draw.
       const resized = resizePending && resize();
       resizePending = false;
@@ -2287,8 +2183,9 @@ void main() { o = uColor; }`;
 
     const sizes = new ResizeObserver(() => { resizePending = true; });
     sizes.observe(view);
-    const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; });
+    const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; schedule(); });
     sight.observe(view);
+    document.addEventListener('visibilitychange', schedule);
     // The clock carries on from the last page, as if the galaxy had kept turning in between.
     let carried = 0;
     try {
@@ -2304,6 +2201,9 @@ void main() { o = uColor; }`;
     const stop = () => {
       if (stopped) return;
       stopped = true;
+      cancelAnimationFrame(animation);
+      clearTimeout(idle);
+      document.removeEventListener('visibilitychange', schedule);
       keepClock();
       window.removeEventListener('pointermove', onPointer);
       window.removeEventListener('touchmove', onTouch);
@@ -2313,7 +2213,7 @@ void main() { o = uColor; }`;
       if (gpu) gpu.destroy();
       if (worker) worker.terminate();
     };
-    requestAnimationFrame(loop);
+    animation = requestAnimationFrame(loop);
   };
 
   document.addEventListener('constellationbg:mount', (event) => start(event.target));

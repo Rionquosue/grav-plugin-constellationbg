@@ -34,6 +34,10 @@ jobs:
             --exclude='.windsurf/' --exclude='.continue/' --exclude='.copilot/' \
             --exclude='.junie/' --exclude='.roo/' --exclude='.cline/' --exclude='.kiro/' \
             ./ dist/constellationbg/
+          npm ci --prefix .github/build --ignore-scripts --no-audit --no-fund
+          .github/build/node_modules/.bin/terser bgfiles/constellation.js \
+            --config-file .github/build/terser.json -o dist/constellationbg/bgfiles/constellation.js
+          node --check dist/constellationbg/bgfiles/constellation.js
           cd dist && zip -qr "grav-plugin-constellationbg-v${VERSION}.zip" constellationbg
 
       - name: Create release
