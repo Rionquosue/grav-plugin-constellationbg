@@ -1,3 +1,11 @@
+# v0.1.9
+## 12/08/2026
+
+1. [](#bugfix)
+    * WebGL looks the same as v0.1.7 again: the gas is drawn at full resolution, the clouds at their earlier detail, and the stars keep their colour over bright gas.
+    * A background whose marker is centred with a CSS transform (or has margins) stays centred, including after a resize; a fixed body background stays in place while scrolling.
+    * Backgrounds in hidden product views start only when first shown, instead of each starting its own renderer on page load. A removed background stops at once and releases its worker and WebGL context.
+
 # v0.1.8
 ## 12/08/2026
 
