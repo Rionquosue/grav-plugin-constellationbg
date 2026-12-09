@@ -3,8 +3,9 @@
 // and crossfades completed images. Both backends animate foreground stars every frame.
 (() => {
   const FRAME_MS = 1000 / 30;
-  // While the window is being resized, the galaxy keeps its current size (stretched to fit) and is only
-  // rebuilt at the new size once the size has stayed put this long.
+  // While the window is being resized, the galaxy keeps its current size, centred in the layer, and is
+  // only rebuilt at the new size once the size has stayed put this long. Browsers don't say when the
+  // window's resize handle is let go, so a pause in size changes stands for it.
   const RESIZE_DELAY_MS = 200;
   const NEBULA_EVERY = 24;
   const NEBULA_SCALE = 0.5;
@@ -2206,14 +2207,28 @@ void main() { o = texture(uTex, vUv); }`;
     window.addEventListener('pointermove', onPointer, { passive: true });
     window.addEventListener('touchmove', onTouch, { passive: true });
 
-    // The first size is taken at once; later changes wait until resizing has paused.
+    // The first size is taken at once. Later changes hold the galaxy at its size, centred, until
+    // resizing has paused; the next frame then rebuilds it at the new size, before it is shown.
     let resizeTimer = 0;
+    let held = false;
+    const release = () => {
+      held = false;
+      layer.classList.remove('constellation--held');
+      resizePending = true;
+    };
     const sizes = new ResizeObserver(() => {
       clearTimeout(resizeTimer);
       if (width < 1 || height < 1) { resizePending = true; return; }
-      resizeTimer = setTimeout(() => { resizePending = true; }, RESIZE_DELAY_MS);
+      if (!held) {
+        held = true;
+        layer.style.setProperty('--constellation-held-width', `${width}px`);
+        layer.style.setProperty('--constellation-held-height', `${height}px`);
+        layer.classList.add('constellation--held');
+      }
+      resizeTimer = setTimeout(release, RESIZE_DELAY_MS);
     });
-    sizes.observe(view);
+    // The layer, not the top canvas: while held, the canvases keep their size.
+    sizes.observe(layer);
     const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; schedule(); });
     sight.observe(view);
     document.addEventListener('visibilitychange', schedule);
