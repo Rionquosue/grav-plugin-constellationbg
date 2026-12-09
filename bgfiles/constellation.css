@@ -23,5 +23,7 @@
   top: 50% !important;
   width: var(--constellation-held-width) !important;
   height: var(--constellation-held-height) !important;
+  max-width: none !important;
+  max-height: none !important;
   translate: -50% -50%;
 }

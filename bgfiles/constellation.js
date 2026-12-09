@@ -3,10 +3,13 @@
 // and crossfades completed images. Both backends animate foreground stars every frame.
 (() => {
   const FRAME_MS = 1000 / 30;
-  // While the window is being resized, the galaxy keeps its current size, centred in the layer, and is
-  // only rebuilt at the new size once the size has stayed put this long. Browsers don't say when the
+  // While the window is being resized, the galaxy keeps its current size, centred in the layer (shrinking
+  // only clips it), and is only rebuilt at the new size once the size has stayed put this long. Browsers don't say when the
   // window's resize handle is let go, so a pause in size changes stands for it.
   const RESIZE_DELAY_MS = 200;
+  // If the window grows past the held size, the galaxy is rebuilt at once this much larger than the
+  // window (each side), so it can keep growing without black showing at the edges.
+  const GROW_BUFFER = 0.5;
   const NEBULA_EVERY = 24;
   const NEBULA_SCALE = 0.5;
   const NEAR_EVERY = 6;
@@ -2208,22 +2211,33 @@ void main() { o = texture(uTex, vUv); }`;
     window.addEventListener('touchmove', onTouch, { passive: true });
 
     // The first size is taken at once. Later changes hold the galaxy at its size, centred, until
-    // resizing has paused; the next frame then rebuilds it at the new size, before it is shown.
+    // resizing has paused; the next frame then rebuilds it at the new size, before it is shown. Growing
+    // past the held size rebuilds it at once, larger than the window by GROW_BUFFER, so no edge shows.
     let resizeTimer = 0;
     let held = false;
+    const holdAt = (w, h) => {
+      layer.style.setProperty('--constellation-held-width', `${w}px`);
+      layer.style.setProperty('--constellation-held-height', `${h}px`);
+    };
     const release = () => {
       held = false;
       layer.classList.remove('constellation--held');
       resizePending = true;
     };
-    const sizes = new ResizeObserver(() => {
+    const sizes = new ResizeObserver(([entry]) => {
       clearTimeout(resizeTimer);
       if (width < 1 || height < 1) { resizePending = true; return; }
+      const box = entry.contentRect;
       if (!held) {
         held = true;
-        layer.style.setProperty('--constellation-held-width', `${width}px`);
-        layer.style.setProperty('--constellation-held-height', `${height}px`);
+        holdAt(width, height);
         layer.classList.add('constellation--held');
+      }
+      // resize() measures the top canvas, which takes the held size.
+      if (box.width > width + 0.5 || box.height > height + 0.5) {
+        // Each side at least the window plus the buffer, never smaller than it already is.
+        holdAt(Math.max(width, Math.ceil(box.width * (1 + GROW_BUFFER))), Math.max(height, Math.ceil(box.height * (1 + GROW_BUFFER))));
+        resizePending = true;
       }
       resizeTimer = setTimeout(release, RESIZE_DELAY_MS);
     });
