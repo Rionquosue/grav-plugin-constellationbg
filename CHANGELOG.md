@@ -1,3 +1,10 @@
+# v0.1.10
+## 12/09/2026
+
+1. [](#improved)
+    * Resizing the window is smooth: while it's being resized the camera keeps its size, centred (shrinking only clips the edges), and is resized to the window once resizing pauses for 200 ms
+    * When the window grows past the camera during a resize, the camera is resized at once to 1.5 times the window, so the edges never show black
+
 # v0.1.9
 ## 12/08/2026
 
