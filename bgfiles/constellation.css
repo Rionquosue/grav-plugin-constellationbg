@@ -15,8 +15,9 @@
   height: 100%;
 }
 
-/* While the window is being resized the galaxy keeps its size, centred; the layer clips what spills
-   over and its black shows around it (bgfiles/constellation.js lets go once resizing pauses). */
+/* While the window is being resized the camera keeps its size, centred; the layer clips what spills
+   over (bgfiles/constellation.js resizes the camera once resizing pauses, or at once with a margin when
+   the window grows past it). */
 .constellationbg.constellation--held > * {
   inset: auto !important;
   left: 50% !important;

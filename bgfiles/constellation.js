@@ -3,12 +3,12 @@
 // and crossfades completed images. Both backends animate foreground stars every frame.
 (() => {
   const FRAME_MS = 1000 / 30;
-  // While the window is being resized, the galaxy keeps its current size, centred in the layer (shrinking
-  // only clips it), and is only rebuilt at the new size once the size has stayed put this long. Browsers don't say when the
-  // window's resize handle is let go, so a pause in size changes stands for it.
+  // While the window is being resized, the camera keeps its current size, centred in the layer (shrinking
+  // only clips it), and is resized to the window once the size has stayed put this long. Browsers don't
+  // say when the window's resize handle is let go, so a pause in size changes stands for it.
   const RESIZE_DELAY_MS = 200;
-  // If the window grows past the held size, the galaxy is rebuilt at once this much larger than the
-  // window (each side), so it can keep growing without black showing at the edges.
+  // If the window grows past the camera while resizing, the camera is resized at once to this much
+  // larger than the window (each side), so it can keep growing without black showing at the edges.
   const GROW_BUFFER = 0.5;
   const NEBULA_EVERY = 24;
   const NEBULA_SCALE = 0.5;
@@ -2210,9 +2210,9 @@ void main() { o = texture(uTex, vUv); }`;
     window.addEventListener('pointermove', onPointer, { passive: true });
     window.addEventListener('touchmove', onTouch, { passive: true });
 
-    // The first size is taken at once. Later changes hold the galaxy at its size, centred, until
-    // resizing has paused; the next frame then rebuilds it at the new size, before it is shown. Growing
-    // past the held size rebuilds it at once, larger than the window by GROW_BUFFER, so no edge shows.
+    // The first size is taken at once. Later changes hold the camera at its size, centred, until
+    // resizing has paused; the next frame then resizes the camera to the window, before it is shown.
+    // Growing past the camera resizes it at once, larger than the window by GROW_BUFFER, so no edge shows.
     let resizeTimer = 0;
     let held = false;
     const holdAt = (w, h) => {
@@ -2241,7 +2241,7 @@ void main() { o = texture(uTex, vUv); }`;
       }
       resizeTimer = setTimeout(release, RESIZE_DELAY_MS);
     });
-    // The layer, not the top canvas: while held, the canvases keep their size.
+    // The layer, not the top canvas: while held, the camera's canvases keep their size.
     sizes.observe(layer);
     const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; schedule(); });
     sight.observe(view);
