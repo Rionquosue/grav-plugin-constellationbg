@@ -3,6 +3,9 @@
 // and crossfades completed images. Both backends animate foreground stars every frame.
 (() => {
   const FRAME_MS = 1000 / 30;
+  // While the window is being resized, the galaxy keeps its current size (stretched to fit) and is only
+  // rebuilt at the new size once the size has stayed put this long.
+  const RESIZE_DELAY_MS = 200;
   const NEBULA_EVERY = 24;
   const NEBULA_SCALE = 0.5;
   const NEAR_EVERY = 6;
@@ -2203,7 +2206,13 @@ void main() { o = texture(uTex, vUv); }`;
     window.addEventListener('pointermove', onPointer, { passive: true });
     window.addEventListener('touchmove', onTouch, { passive: true });
 
-    const sizes = new ResizeObserver(() => { resizePending = true; });
+    // The first size is taken at once; later changes wait until resizing has paused.
+    let resizeTimer = 0;
+    const sizes = new ResizeObserver(() => {
+      clearTimeout(resizeTimer);
+      if (width < 1 || height < 1) { resizePending = true; return; }
+      resizeTimer = setTimeout(() => { resizePending = true; }, RESIZE_DELAY_MS);
+    });
     sizes.observe(view);
     const sight = new IntersectionObserver((entries) => { onScreen = entries[entries.length - 1].isIntersecting; schedule(); });
     sight.observe(view);
@@ -2227,6 +2236,7 @@ void main() { o = texture(uTex, vUv); }`;
       layer.removeEventListener('constellationbg:unmount', stop);
       cancelAnimationFrame(animation);
       clearTimeout(idle);
+      clearTimeout(resizeTimer);
       document.removeEventListener('visibilitychange', schedule);
       keepClock();
       window.removeEventListener('pointermove', onPointer);
